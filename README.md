@@ -1,3 +1,4 @@
+
 # VelixAgent
 
 **A powerful, extensible AI coding assistant and command-line agent.**
@@ -73,6 +74,37 @@ velix [OPTIONS] [TASK]
 
 If `TASK` is omitted, VelixAgent starts the interactive REPL with persistent history.
 
+### Interactive REPL Slash Commands
+
+Within the interactive REPL (`velix`), the following commands are available:
+
+| Command | Description |
+|---|---|
+| `/help` | Show available REPL commands and usage. |
+| `/diff` | Compare host workspace with active shadow workspace; display unified diffs. |
+| `/apply [flags]` | Apply verified shadow changes to the host repository with conflict detection and rollback. |
+| `/discard` | Safely remove the active shadow workspace and abandon all pending changes. |
+| `/auto <task>` | Run the autonomous coding and self-correction pipeline inside the shadow workspace. |
+| `/test [args]` | Run test suite in active shadow workspace (or host repository) with failure diagnosis. |
+| `/workspace` | Display workspace summary (root, file/directory counts, total size). |
+| `/status` | Show session ID, active provider chain, and provider cooldown status. |
+| `/config` | Display currently resolved configuration settings. |
+| `/clear` | Clear the terminal screen and reset short-term conversation context. |
+| `/version` | Show application version. |
+| `/exit`, `/quit` | Exit the REPL session cleanly. |
+
+#### Reconciliation Safeguards: `/apply`, `/diff`, and `/discard`
+
+- **`/diff`:** Computes high-fidelity unified diffs between the original host repository and the shadow workspace. Binary files, large files exceeding size limits, and symlink targets are handled safely without loading excess data into memory.
+- **`/apply`:** Transactionally applies changes from the shadow workspace to the host repository.
+  - **Explicit Confirmation Safeguard:** By default, `/apply` displays a list of affected files and prompts for interactive user confirmation (`Apply these changes to the original repository? [y/N]: `). The host workspace is modified **only after explicit affirmative user confirmation**.
+  - **Non-Interactive Flags (`--yes`, `-y`, `--force`):** When `/apply --yes`, `/apply -y`, or `/apply --force` is passed, the interactive confirmation prompt is bypassed.
+    > [!WARNING]
+    > **Consequences of Non-Interactive Confirmation Flags:** Passing `--yes`, `-y`, or `--force` skips the manual human-in-the-loop review prompt and applies modifications immediately. Use non-interactive flags only in trusted, automated environments. Note that even with `--yes`, all underlying security safeguards (path traversal prevention, `.git` protection, symlink escape checks, baseline snapshot conflict detection, and transactional rollback) remain strictly enforced.
+  - **Conflict Detection:** Before making changes, `/apply` compares the host repository against the baseline snapshot recorded at shadow creation. If any host files were modified or deleted externally (TOCTOU conflict), the apply operation aborts immediately with a `ConflictError`.
+  - **Atomic Writes & Rollback:** Changes are staged to a temporary backup directory. Individual files are updated atomically. If any error occurs during application, an automatic full rollback restores all modified, deleted, and newly added files to their baseline state.
+- **`/discard`:** Safely destroys the temporary shadow workspace using recursive permission-aware removal (`shutil.rmtree`), leaving the original host repository 100% sacrosanct and untouched.
+
 ---
 
 ## Configuration
@@ -120,13 +152,13 @@ velix "refactor the database module"
 VELIX_USE_SHADOW_WORKSPACE=true
 ```
 
-### How It Works
+### Workflow & Lifecycle
 
-1. On task start, the agent's host workspace is recursively copied into a temporary directory (the *shadow root*).
-2. `.git` directories are excluded. Symlinks that escape the workspace boundary are skipped.
-3. The agent's working directory (`cwd`) and all filesystem tools (read, write, edit, search, list) are rebound to the shadow root.
-4. Shell commands (`RunCommandTool`) execute with the shadow root as their working directory.
-5. On completion — whether success, failure, exception, or `KeyboardInterrupt` — the shadow directory is removed.
+1. **Seeding:** The host workspace is copied into a temporary shadow directory using secure directory-FD traversal (`O_NOFOLLOW | O_DIRECTORY`) on supported platforms. Credentials (`.env`, `.env.*`, `.netrc`, `.ssh`, `.aws`, `.kube`, private keys) and `.git` repositories are strictly excluded.
+2. **Execution:** Agent filesystem tools (read, write, edit, list, search) and shell execution are rebound strictly to the shadow root.
+3. **Inspection & Testing:** Use `/diff` to inspect unified diffs and `/test` to run test suites directly inside the shadow copy.
+4. **Autonomous Self-Correction (`/auto`):** Under `/auto <task>`, VelixAgent executes an iterative coding loop within the shadow workspace: making edits, detecting test suites (`DynamicTestRunner`), diagnosing failures (`parse_test_failures`), and attempting self-correction up to a bounded retry limit while compacting long conversation contexts.
+5. **Reconciliation or Discard:** Host repository synchronization is never automatic. Changes remain in the shadow workspace until the user explicitly runs `/apply` (which requires interactive confirmation) or `/discard` (which safely deletes the shadow directory).
 
 ### Shadow Workspace Environment Variables
 
@@ -136,12 +168,12 @@ VELIX_USE_SHADOW_WORKSPACE=true
 | `VELIX_SHADOW_MAX_FILES`     | `100000`      | Maximum file/directory entries allowed during seeding. |
 | `VELIX_SHADOW_MAX_BYTES`     | `2147483648` (2 GB) | Maximum total bytes allowed during seeding. |
 
-### Limitations
+### Operational Properties & Limitations
 
-- **No automatic write-back.** Changes made inside the shadow workspace are discarded on cleanup. There is currently no `apply_plan()` or synchronization mechanism.
-- **Not a security sandbox.** Shadow mode isolates file paths but does not restrict network, IPC, or process-level access. For process-level sandboxing, see the Sandbox Architecture section below.
-- **Large projects.** Seeding copies every file (excluding `.git`). Projects exceeding `VELIX_SHADOW_MAX_FILES` or `VELIX_SHADOW_MAX_BYTES` will fail with a `SeedingFailedError`.
-- **Platform behavior.** File-descriptor-based directory traversal (`O_DIRECTORY | O_NOFOLLOW`) is used on platforms that support it. Cleanup uses `shutil.rmtree` with permission-repair fallbacks.
+- **No automatic write-back:** Changes made inside the shadow workspace are never written back to the host repository automatically. Modifications are applied only upon explicit invocation of `/apply` with affirmative confirmation.
+- **Not an OS-level sandbox:** Shadow workspace provides directory-level filesystem copy isolation. It confines agent tool file operations to the shadow directory, but does not isolate network, IPC, or kernel system calls. For process-level sandboxing, see Sandbox Architecture below.
+- **Large projects:** Seeding copies project files (excluding git metadata, virtualenvs, dependencies, and credential stores). Projects exceeding `VELIX_SHADOW_MAX_FILES` or `VELIX_SHADOW_MAX_BYTES` fail closed with `SeedingFailedError`.
+- **Platform behavior:** File-descriptor-based directory traversal (`O_DIRECTORY | O_NOFOLLOW`) is enforced on POSIX platforms. Cleanup uses permission-repair fallbacks (`reliable_rmtree`).
 
 ---
 
@@ -150,12 +182,16 @@ VELIX_USE_SHADOW_WORKSPACE=true
 VelixAgent uses a platform-specific sandbox architecture to isolate tool execution, with **macOS and Windows as the only supported platforms**:
 
 *   **macOS (Supported):** Uses Apple Seatbelt (`sandbox-exec`) profile generation.
-    *   *Enforced:* Workspace filesystem isolation, network denial (outbound & localhost), `RLIMIT_CPU` limits, execution timeouts, output truncation, and secret redaction.
-    *   *Security Limitation:* Double-forked processes that reparent to PID 1 (`launchd`) escape user-space process-tree walks because Darwin lacks kernel PID namespaces. Session-leader termination and workspace confinement remain strictly enforced.
+    *   *Enforced:* Workspace filesystem isolation, network denial (outbound & localhost), `RLIMIT_CPU` limits, execution timeouts, output truncation, secret redaction, and token-based process-tree reaping.
+    *   *Process-Tree Containment:* Process-group termination (`os.killpg`) combined with per-execution token tracking (`VELIX_EXECUTION_TOKEN`) sweeps and reaps orphaned, double-forked, and `setsid()` descendants adopted by PID 1 (`launchd`).
 *   **Windows (Supported):** Uses native Win32 Job Objects via ctypes (`SetInformationJobObject`).
-    *   *Enforced:* Process tree containment, execution timeouts, active process limits, memory limits, output truncation, and secret redaction. **Does not require Administrator privileges.**
-    *   *Security Limitation:* Native filesystem and network isolation are currently **unsupported** (no AppContainer or Windows Filtering Platform rules). Tests requiring filesystem/network isolation skip on Windows; skips are never treated as proof of isolation.
-*   **Linux (Unsupported):** Linux is explicitly unsupported for sandbox execution. The sandbox fails closed immediately with an `UnsupportedPlatformError` (`"Sandbox backend unavailable for unsupported platform: Linux"`). It **never** silently falls back to unrestricted subprocess execution.
+    *   *Enforced:* Process tree containment (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), execution timeouts, active process limits, memory limits, output truncation, and secret redaction. **Does not require Administrator privileges.**
+    *   *Filesystem & Network Isolation Status:* Native filesystem and network isolation are **unsupported** on Windows Tier 1 (no AppContainer or Windows Filtering Platform rules). Unsupported isolation capabilities are never claimed or mocked.
+    *   *Policy Mode Handling on Windows:*
+        *   **STRICT Mode:** Fails closed immediately (`SandboxError: Capability 'filesystem_isolation' is required in STRICT mode but is UNSUPPORTED`). Unconfined execution is strictly prevented.
+        *   **BALANCED & DEVELOPMENT Modes:** Execution proceeds with Job Object process containment, timeouts, process limits, and memory limits. A structured warning is emitted and a `UNISOLATED_FILESYSTEM` security event is recorded in `SandboxResult.security_events`.
+        *   **Network Isolation:** Demanding network isolation (`allow_network=False`) fails closed immediately with `SandboxError: Network isolation is unavailable on Windows Tier 1`.
+*   **Linux (Unsupported):** Linux is explicitly unsupported for sandbox execution. The sandbox fails closed immediately with an `UnsupportedPlatformError` (`"Sandbox backend unavailable for platform: Linux"`). It **never** falls back to unrestricted subprocess execution.
 
 ---
 

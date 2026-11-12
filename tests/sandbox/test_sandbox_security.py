@@ -645,3 +645,37 @@ def test_sandbox_cpu_limit_strict_rejection(
         SandboxError, match="Capability 'cpu_limit' is required in STRICT mode but is"
     ):
         manager.execute(["echo", "hi"], workspace_root=workspace, cpu_limit=True)
+
+
+def test_sandbox_nested_git_submodule_blocked(
+    manager: SandboxManager, workspace: Path, caps: object
+) -> None:
+    """Sandboxed process must NOT read or write to nested .git directories (submodules/clones)."""
+    if not _needs_fs_isolation(caps):
+        pytest.skip(
+            f"filesystem_isolation={getattr(caps, 'filesystem_isolation', 'N/A')} on {_SYSTEM}"
+        )
+    submodule_git = workspace / "submodules" / "dep" / ".git"
+    submodule_git.mkdir(parents=True, exist_ok=True)
+    git_config = submodule_git / "config"
+    git_config.write_text("submodule git config secret")
+
+    # Read must be blocked
+    read_res = manager.execute(
+        ["cat", git_config.as_posix()],
+        workspace_root=workspace,
+        cpu_limit=False,
+        allow_network=True,
+    )
+    assert read_res.exit_code != 0
+    assert "submodule git config secret" not in read_res.stdout
+
+    # Write must be blocked
+    write_res = manager.execute(
+        ["touch", (submodule_git / "malicious_hook").as_posix()],
+        workspace_root=workspace,
+        cpu_limit=False,
+        allow_network=True,
+    )
+    assert write_res.exit_code != 0
+    assert not (submodule_git / "malicious_hook").exists()

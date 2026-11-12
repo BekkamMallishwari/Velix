@@ -19,7 +19,7 @@ Architecture note:
 from __future__ import annotations
 
 import time
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 
@@ -27,6 +27,9 @@ from velix_agent import __version__
 from velix_agent.cli.console import get_console, print_error
 from velix_agent.core.errors import VelixError
 from velix_agent.core.logging import get_logger
+
+if TYPE_CHECKING:
+    from velix_agent.core.runtime import Runtime
 
 logger = get_logger("cli")
 
@@ -178,7 +181,7 @@ def main(
         raise typer.Exit(code=1) from exc
 
 
-def _run_one_shot(runtime: "Runtime", task: str) -> None:
+def _run_one_shot(runtime: Runtime, task: str) -> None:
     """Execute a one-shot task with a live progress spinner."""
     from rich.status import Status
 

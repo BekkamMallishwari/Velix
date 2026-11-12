@@ -153,19 +153,25 @@ class SandboxManager:
         if p.anchor and p == Path(p.anchor):
             return True
 
-        resolved = p.resolve()
-        if resolved.parent == resolved:
-            return True
-        if resolved.anchor and resolved == Path(resolved.anchor):
-            return True
-        res_str = str(resolved).rstrip("\\/")
-        anc_str = resolved.anchor.rstrip("\\/")
-        return bool(anc_str and res_str.lower() == anc_str.lower())
+        try:
+            resolved = p.resolve()
+            if resolved.parent == resolved:
+                return True
+            if resolved.anchor and resolved == Path(resolved.anchor):
+                return True
+            res_str = str(resolved).rstrip("\\/")
+            anc_str = resolved.anchor.rstrip("\\/")
+            return bool(anc_str and res_str.lower() == anc_str.lower())
+        except (OSError, RuntimeError):
+            return False
 
     @staticmethod
     def _is_home_directory(path: Path | str) -> bool:
         """Check if path refers to the current user's home directory."""
-        p = Path(path).resolve()
+        try:
+            p = Path(path).resolve()
+        except (OSError, RuntimeError):
+            p = Path(path)
 
         home_candidates: list[Path] = []
         with contextlib.suppress(Exception):
@@ -291,9 +297,114 @@ class SandboxManager:
 
         return False
 
+    @staticmethod
+    def _is_git_path(path: Path | str) -> bool:
+        """Check if path is a .git directory or resides within one."""
+        p = Path(path)
+        for part in p.parts:
+            if part.lower() == ".git":
+                return True
+        try:
+            resolved = p.resolve()
+            for part in resolved.parts:
+                if part.lower() == ".git":
+                    return True
+        except (OSError, RuntimeError):
+            # Fail closed: path resolution errors (symlink loop, inaccessible path)
+            # prevent establishing that the path does not reside within or target .git.
+            return True
+        except Exception:
+            return True
+        return False
+
+    @classmethod
+    def _is_shared_or_temp_root(cls, path: Path | str) -> bool:
+        """Check if path refers to a shared system temporary directory or user container root."""
+        raw_str = str(path).strip().replace("\\", "/")
+        norm = re.sub(r"/+", "/", raw_str).rstrip("/")
+        lower = norm.lower()
+
+        shared_exact = {
+            "/tmp",
+            "/var/tmp",
+            "/private/tmp",
+            "/private/var/tmp",
+            "/users",
+            "/home",
+            "c:/users",
+            "c:/temp",
+            "d:/users",
+            "d:/temp",
+        }
+        if lower in shared_exact:
+            return True
+
+        try:
+            p = Path(path).resolve()
+            res_str = str(p).replace("\\", "/")
+            res_norm = re.sub(r"/+", "/", res_str).rstrip("/")
+            res_clean = cls._clean_macos_data_volume(res_norm).lower()
+            if res_clean in shared_exact or res_norm.lower() in shared_exact:
+                return True
+        except Exception:
+            pass
+
+        return False
+
+    @classmethod
+    def _is_sensitive_user_path(cls, path: Path | str) -> bool:
+        """Check if path refers to a user credential directory or its descendant."""
+        sensitive_dirs = {
+            ".ssh",
+            ".aws",
+            ".kube",
+            ".gnupg",
+            ".gpg",
+            ".azure",
+            ".docker",
+            ".password-store",
+            ".config",
+        }
+
+        home_candidates: list[Path] = []
+        with contextlib.suppress(Exception):
+            home_candidates.append(Path.home().resolve())
+        if os.environ.get("HOME"):
+            with contextlib.suppress(Exception):
+                home_candidates.append(Path(os.environ["HOME"]).resolve())
+        if os.environ.get("USERPROFILE"):
+            with contextlib.suppress(Exception):
+                home_candidates.append(Path(os.environ["USERPROFILE"]).resolve())
+
+        p = Path(path).expanduser()
+        try:
+            resolved = p.resolve()
+        except Exception:
+            resolved = p
+
+        for home in home_candidates:
+            for s in sensitive_dirs:
+                target = (home / s).resolve()
+                if p == target or resolved == target:
+                    return True
+                if (home / s) in p.parents or target in resolved.parents:
+                    return True
+        return False
+
     def _validate_workspace_root(self, workspace_root: str | Path) -> Path:
         """Validate that workspace_root is an existing directory and not a dangerous root."""
+        raw_str = str(workspace_root).strip()
+        if not raw_str:
+            raise SandboxError("Workspace root must not be empty or whitespace-only")
+
         raw_path = Path(workspace_root)
+        try:
+            root = raw_path.expanduser().resolve()
+        except (OSError, RuntimeError) as e:
+            raise SandboxError(
+                f"Invalid workspace root '{workspace_root}': cannot resolve path: {e}"
+            ) from e
+
         if self._is_filesystem_root(workspace_root) or self._is_filesystem_root(raw_path):
             raise SandboxError(
                 f"Invalid workspace root '{workspace_root}': filesystem root is not allowed"
@@ -306,7 +417,22 @@ class SandboxManager:
                 f"Invalid workspace root '{workspace_root}': system directory is not allowed"
             )
 
-        root = raw_path.expanduser().resolve()
+        if self._is_shared_or_temp_root(workspace_root) or self._is_shared_or_temp_root(raw_path):
+            raise SandboxError(
+                f"Invalid workspace root '{workspace_root}': shared system directory is not allowed"
+            )
+
+        if self._is_git_path(workspace_root) or self._is_git_path(raw_path):
+            raise SandboxError(
+                f"Invalid workspace root '{workspace_root}': .git directory is not allowed"
+            )
+
+        if self._is_sensitive_user_path(workspace_root) or self._is_sensitive_user_path(raw_path):
+            raise SandboxError(
+                f"Invalid workspace root '{workspace_root}': "
+                "sensitive user directory is not allowed"
+            )
+
         if self._is_filesystem_root(root):
             raise SandboxError(
                 f"Invalid workspace root '{workspace_root}': filesystem root is not allowed"
@@ -317,8 +443,27 @@ class SandboxManager:
                 f"Invalid workspace root '{workspace_root}': system directory is not allowed"
             )
 
-        if not root.is_dir():
-            raise SandboxError(f"Invalid workspace root: {root}")
+        if self._is_shared_or_temp_root(root):
+            raise SandboxError(
+                f"Invalid workspace root '{workspace_root}': shared system directory is not allowed"
+            )
+
+        if self._is_git_path(root):
+            raise SandboxError(
+                f"Invalid workspace root '{workspace_root}': .git directory is not allowed"
+            )
+
+        if self._is_sensitive_user_path(root):
+            raise SandboxError(
+                f"Invalid workspace root '{workspace_root}': "
+                "sensitive user directory is not allowed"
+            )
+
+        try:
+            if not root.is_dir():
+                raise SandboxError(f"Invalid workspace root: {root}")
+        except OSError as e:
+            raise SandboxError(f"Invalid workspace root '{workspace_root}': {e}") from e
 
         if self._is_home_directory(root) or self._is_home_directory(workspace_root):
             raise SandboxError(
@@ -357,6 +502,18 @@ class SandboxManager:
                 the stream's truncation_status is flagged True, and OUTPUT_TRUNCATION_MARKER
                 is appended to the returned string.
         """
+        if not isinstance(command, list):
+            raise SandboxError(f"Command must be a list of strings, got {type(command).__name__}")
+        if not command:
+            raise SandboxError("Command must not be empty")
+        for arg in command:
+            if not isinstance(arg, str):
+                raise SandboxError("All command arguments must be strings")
+            if not arg.strip():
+                raise SandboxError(
+                    f"Command arguments must not be empty or whitespace-only: got {arg!r}"
+                )
+
         if max_output_size < 0:
             raise SandboxError(f"max_output_size must be non-negative, got {max_output_size}")
 

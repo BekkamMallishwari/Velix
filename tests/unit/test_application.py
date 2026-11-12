@@ -1,6 +1,5 @@
 """Tests for the autonomous coding loop."""
 
-import pytest
 from typing import Any
 
 from velix_agent.core.agent import Agent
@@ -20,10 +19,9 @@ class FakeProvider:
 
     def generate(self, messages: list[Any], tools: Any = None) -> AgentResponse:
         content = messages[-1].content
-        if isinstance(content, list) and len(content) > 0:
-            if hasattr(content[0], "text"):
-                self.prompts.append(content[0].text)
-        
+        if isinstance(content, list) and len(content) > 0 and hasattr(content[0], "text"):
+            self.prompts.append(content[0].text)
+
         if self.call_count < len(self.responses):
             resp = self.responses[self.call_count]
             self.call_count += 1
@@ -32,7 +30,12 @@ class FakeProvider:
 
 
 class FakePlanner:
-    def __init__(self, plan: TaskPlan | Exception, runtime_manager: Any = None, sandbox_manager: Any = None) -> None:
+    def __init__(
+        self,
+        plan: TaskPlan | Exception,
+        runtime_manager: Any = None,
+        sandbox_manager: Any = None,
+    ) -> None:
         self.plan = plan
         self.runtime_manager = runtime_manager
         self.sandbox_manager = sandbox_manager

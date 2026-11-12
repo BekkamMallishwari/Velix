@@ -46,6 +46,10 @@ class ConversationContext:
         """Retrieve all messages in the context."""
         return list(self._messages)
 
+    def set_messages(self, messages: list[Message]) -> None:
+        """Replace all messages in the context with a new sequence."""
+        self._messages = list(messages)
+
     def clear(self, system_message: str | None = None) -> None:
         """Clear the context, optionally re-adding a system message."""
         self._messages.clear()

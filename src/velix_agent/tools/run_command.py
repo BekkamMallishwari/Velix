@@ -13,9 +13,10 @@ class RunCommandTool(Tool):
 
     def __init__(self, sandbox: SandboxManager, workspace_root: Path | str) -> None:
         self.sandbox = sandbox
-        self.workspace_root = Path(workspace_root).resolve()
-        if not self.workspace_root.is_dir():
-            raise ValueError(f"Invalid workspace root: {self.workspace_root}")
+        try:
+            self.workspace_root = self.sandbox._validate_workspace_root(workspace_root)
+        except SandboxError as e:
+            raise ValueError(f"Invalid workspace root: {e}") from e
 
     @property
     def name(self) -> str:

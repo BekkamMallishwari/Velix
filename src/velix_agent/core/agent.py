@@ -139,7 +139,7 @@ class Agent:
 
         self.cwd = Path(os.getcwd())
 
-    def _inject_project_memory(self, user_input: str, parts: list["Any"]) -> None:
+    def _inject_project_memory(self, user_input: str, parts: list[Any]) -> None:
         """Inject historical project memory into the user's message parts."""
         if not self.config.enable_memory or not self.memory_manager:
             return
@@ -165,10 +165,11 @@ class Agent:
             logger.warning("Failed to inject passive memory: %s", e)
 
     def execute_turn(self, new_messages: list[Message], budget: Any = None) -> AgentResponse | None:
-        """Execute exactly one turn (LLM generation + tool execution). Returns AgentResponse if final, else None."""
+        """Execute one turn (LLM generation + tool execution).
+
+        Returns AgentResponse if final, else None.
+        """
         from velix_agent.core.message import Message, MessagePart, TextPart, ToolResultPart
-        import time
-        from velix_agent.core.response import AgentResponse
 
         if not self._provider:
             return None
@@ -241,7 +242,9 @@ class Agent:
 
             if RepeatedActionDetector.check_repeated_calls(new_messages, tc, limit=3):
                 duration = time.perf_counter() - start_time
-                error_msg = "Repeated tool call limit reached: identical action attempted too many times."
+                error_msg = (
+                    "Repeated tool call limit reached: identical action attempted too many times."
+                )
                 logger.debug(
                     "Tool execution: name=%s id=%s status=error duration=%.3fs error=%r",
                     tc.tool_name,
@@ -376,7 +379,7 @@ class Agent:
             )
 
         try:
-            from velix_agent.core.message import Message, MessagePart, TextPart, ToolResultPart
+            from velix_agent.core.message import Message
 
             # We will accumulate messages generated in this turn
             new_messages: list[Message] = [Message(role="user", content=parts)]

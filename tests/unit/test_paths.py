@@ -136,6 +136,18 @@ class TestResolveSafePath:
         result = resolve_safe_path(workspace, "symlink.txt")
         assert result == inside.resolve()
 
+    def test_symlink_loop_fails_closed(self, workspace: Path) -> None:
+        loop_a = workspace / "loop_a"
+        loop_b = workspace / "loop_b"
+        try:
+            loop_a.symlink_to(loop_b)
+            loop_b.symlink_to(loop_a)
+        except (OSError, NotImplementedError):
+            pytest.skip("Symlinks not supported on this filesystem")
+
+        with pytest.raises(PermissionError, match="Access denied: cannot resolve target path"):
+            resolve_safe_path(workspace, "loop_a")
+
     def test_nonexistent_file_inside_workspace_allowed(self, workspace: Path) -> None:
         result = resolve_safe_path(workspace, "new_file.txt", is_write=True)
         assert result == workspace / "new_file.txt"
@@ -155,3 +167,56 @@ class TestResolveSafePath:
         git_dir.mkdir()
         with pytest.raises(PermissionError, match=r"Cannot access protected \.git paths"):
             resolve_safe_path(workspace, ".git/config")
+
+
+    def test_null_byte_injection_rejected(self, workspace: Path) -> None:
+        with pytest.raises(PermissionError, match="null bytes"):
+            resolve_safe_path(workspace, "file\x00.txt")
+
+    def test_null_byte_in_directory_rejected(self, workspace: Path) -> None:
+        with pytest.raises(PermissionError, match="null bytes"):
+            resolve_safe_path(workspace, "sub\x00dir/file.txt")
+
+    def test_sensitive_kube_rejected(self, workspace: Path) -> None:
+        """Verify .kube is blocked (was missing from original list)."""
+        home = Path.home()
+        with pytest.raises(PermissionError, match="sensitive location"):
+            resolve_safe_path(home, ".kube/config")
+
+    def test_sensitive_gnupg_rejected(self, workspace: Path) -> None:
+        """Verify .gnupg is blocked (was missing from original list)."""
+        home = Path.home()
+        with pytest.raises(PermissionError, match="sensitive location"):
+            resolve_safe_path(home, ".gnupg/pubring.kbx")
+
+    def test_sensitive_docker_rejected(self, workspace: Path) -> None:
+        """Verify .docker is blocked (was missing from original list)."""
+        home = Path.home()
+        with pytest.raises(PermissionError, match="sensitive location"):
+            resolve_safe_path(home, ".docker/config.json")
+
+    def test_sensitive_azure_rejected(self, workspace: Path) -> None:
+        """Verify .azure is blocked (was missing from original list)."""
+        home = Path.home()
+        with pytest.raises(PermissionError, match="sensitive location"):
+            resolve_safe_path(home, ".azure/accessTokens.json")
+
+    def test_sensitive_password_store_rejected(
+        self, workspace: Path
+    ) -> None:
+        """Verify .password-store is blocked."""
+        home = Path.home()
+        with pytest.raises(PermissionError, match="sensitive location"):
+            resolve_safe_path(home, ".password-store/site.gpg")
+
+    def test_nested_git_rejected(self, workspace: Path) -> None:
+        """Verify nested .git within subdirectories is blocked."""
+        sub = workspace / "sub"
+        sub.mkdir()
+        git_sub = sub / ".git"
+        git_sub.mkdir()
+        with pytest.raises(
+            PermissionError,
+            match=r"Cannot access protected \.git paths",
+        ):
+            resolve_safe_path(workspace, "sub/.git/HEAD")

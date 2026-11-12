@@ -982,6 +982,16 @@ def test_sandbox_workspace_root_rejects_nonexistent_directory(tmp_path: Path) ->
         manager.execute(["echo", "hi"], nonexistent, mode="BALANCED")
 
 
+def test_sandbox_workspace_root_rejects_empty_or_whitespace() -> None:
+    """Empty or whitespace-only workspace roots must be rejected."""
+    manager = SandboxManager()
+    with pytest.raises(SandboxError, match="Workspace root must not be empty or whitespace-only"):
+        manager._validate_workspace_root("")
+
+    with pytest.raises(SandboxError, match="Workspace root must not be empty or whitespace-only"):
+        manager._validate_workspace_root("   \t\n")
+
+
 def test_sandbox_workspace_root_accepts_valid_nested_directory(tmp_path: Path) -> None:
     """Valid nested project directories must be accepted and successfully executed."""
     manager = SandboxManager()
@@ -1273,3 +1283,210 @@ def test_cross_platform_fs_isolation_supported_no_warning_or_event(
     assert "UNISOLATED_FILESYSTEM" not in caplog.text
     assert "Filesystem isolation is UNSUPPORTED" not in caplog.text
     assert not any("UNISOLATED_FILESYSTEM" in ev for ev in result.security_events)
+
+
+# ---------------------------------------------------------------------------
+# Workspace-root security hardening regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "shared_path",
+    [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/Users",
+        "/home",
+        "C:\\Users",
+        "C:\\Temp",
+        "c:/users",
+        "c:/temp",
+    ],
+)
+def test_sandbox_workspace_root_rejects_shared_system_directories(shared_path: str) -> None:
+    """Shared system temporary roots and multi-user home roots must be rejected."""
+    manager = SandboxManager()
+    assert SandboxManager._is_shared_or_temp_root(shared_path)
+    with pytest.raises(SandboxError, match="shared system directory is not allowed"):
+        manager._validate_workspace_root(shared_path)
+
+
+@pytest.mark.parametrize(
+    "sensitive_dir_name",
+    [
+        ".ssh",
+        ".aws",
+        ".kube",
+        ".gnupg",
+        ".gpg",
+        ".azure",
+        ".docker",
+        ".password-store",
+        ".config",
+    ],
+)
+def test_sandbox_workspace_root_rejects_sensitive_user_directories(
+    sensitive_dir_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """User credential directories and their descendants must never be allowed as workspace."""
+    fake_home = tmp_path / "fake_user"
+    fake_home.mkdir()
+    target_dir = fake_home / sensitive_dir_name
+    target_dir.mkdir(parents=True)
+    nested_dir = target_dir / "keys"
+    nested_dir.mkdir(parents=True)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    manager = SandboxManager()
+    # Check parent sensitive directory
+    with pytest.raises(SandboxError, match="sensitive user directory is not allowed"):
+        manager._validate_workspace_root(target_dir)
+
+    # Check nested subdirectory under sensitive directory
+    with pytest.raises(SandboxError, match="sensitive user directory is not allowed"):
+        manager._validate_workspace_root(nested_dir)
+
+
+def test_sandbox_workspace_root_rejects_git_directories(tmp_path: Path) -> None:
+    """A .git directory or any descendant inside .git must be rejected as workspace root."""
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    nested_git = git_dir / "hooks"
+    nested_git.mkdir()
+
+    manager = SandboxManager()
+    with pytest.raises(SandboxError, match=r"\.git directory is not allowed"):
+        manager._validate_workspace_root(git_dir)
+
+    with pytest.raises(SandboxError, match=r"\.git directory is not allowed"):
+        manager._validate_workspace_root(nested_git)
+
+
+def test_sandbox_command_validation_rejects_invalid_types_and_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SandboxManager.execute must validate command structure and reject malformed inputs."""
+    manager = SandboxManager()
+    valid_ws = tmp_path / "valid_ws"
+    valid_ws.mkdir()
+
+    # 1. Non-list command (e.g. string)
+    with pytest.raises(SandboxError, match="Command must be a list of strings"):
+        manager.execute("echo hi", valid_ws)  # type: ignore[arg-type]
+
+    # 2. Empty list
+    with pytest.raises(SandboxError, match="Command must not be empty"):
+        manager.execute([], valid_ws)
+
+    # 3. Non-string elements in list
+    with pytest.raises(SandboxError, match="All command arguments must be strings"):
+        manager.execute(["echo", 123], valid_ws)  # type: ignore[list-item]
+
+    # 4. Whitespace-only or empty command strings
+    with pytest.raises(
+        SandboxError, match="Command arguments must not be empty or whitespace-only"
+    ):
+        manager.execute(["   ", ""], valid_ws)
+
+    with pytest.raises(
+        SandboxError, match="Command arguments must not be empty or whitespace-only"
+    ):
+        manager.execute(["", "echo"], valid_ws)
+
+    with pytest.raises(
+        SandboxError, match="Command arguments must not be empty or whitespace-only"
+    ):
+        manager.execute(["echo", " "], valid_ws)
+
+    with pytest.raises(
+        SandboxError, match="Command arguments must not be empty or whitespace-only"
+    ):
+        manager.execute(["echo", "\t\n"], valid_ws)
+
+    # 5. Valid command passes command validation
+    if manager.backend:
+        monkeypatch.setattr(
+            manager.backend,
+            "execute",
+            lambda cmd, policy, timeout: SandboxResult(
+                stdout="ok\n", stderr="", exit_code=0, command=cmd
+            ),
+        )
+        res = manager.execute(["echo", "hello"], valid_ws)
+        assert res.exit_code == 0
+        assert res.stdout == "ok\n"
+
+
+def test_sandbox_workspace_root_fail_closed_on_resolution_error(tmp_path: Path) -> None:
+    """_validate_workspace_root and _is_git_path must fail closed on resolution errors."""
+    manager = SandboxManager()
+
+    # 1. Symlink loop
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    try:
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        has_symlinks = True
+    except (OSError, NotImplementedError):
+        has_symlinks = False
+
+    if has_symlinks:
+        # _is_git_path must fail closed (return True)
+        assert manager._is_git_path(loop_a) is True
+
+        # _validate_workspace_root must reject the unresolvable symlink loop
+        with pytest.raises(SandboxError):
+            manager._validate_workspace_root(loop_a)
+
+    # 2. Inaccessible path (chmod 000)
+    inaccessible = tmp_path / "inaccessible"
+    inaccessible.mkdir()
+    try:
+        inaccessible.chmod(0)
+        with pytest.raises(SandboxError):
+            manager._validate_workspace_root(inaccessible / "forbidden_sub")
+    finally:
+        with contextlib.suppress(OSError):
+            inaccessible.chmod(0o755)
+
+    # 3. Legitimate directory must be accepted without error
+    legit_dir = tmp_path / "legit_dir"
+    legit_dir.mkdir()
+    assert manager._is_git_path(legit_dir) is False
+    validated = manager._validate_workspace_root(legit_dir)
+    assert validated.resolve() == legit_dir.resolve()
+
+
+def test_run_command_tool_initialization_rejects_sensitive_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RunCommandTool must fail initialization if given a dangerous or sensitive workspace root."""
+    from velix_agent.tools.run_command import RunCommandTool
+
+    manager = SandboxManager()
+
+    # 1. Root /
+    with pytest.raises(ValueError, match="filesystem root is not allowed"):
+        RunCommandTool(sandbox=manager, workspace_root="/")
+
+    # 2. .git directory
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    with pytest.raises(ValueError, match=r"\.git directory is not allowed"):
+        RunCommandTool(sandbox=manager, workspace_root=git_dir)
+
+    # 3. Sensitive user dir
+    fake_home = tmp_path / "dev_home"
+    fake_home.mkdir()
+    ssh_dir = fake_home / ".ssh"
+    ssh_dir.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    with pytest.raises(ValueError, match="sensitive user directory is not allowed"):
+        RunCommandTool(sandbox=manager, workspace_root=ssh_dir)

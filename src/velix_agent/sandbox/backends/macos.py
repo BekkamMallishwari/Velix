@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import typing
+import uuid
 
 from velix_agent.core.logging import get_logger
 from velix_agent.sandbox.backends.base import SandboxBackend
@@ -118,6 +119,19 @@ class MacOSSandboxBackend(SandboxBackend):
             profile.append(f'(allow file-read* file-write* (subpath "{escaped_raw}"))')
             profile.append(f'(deny file-read* file-write* (subpath "{escaped_raw}/.git"))')
 
+        # Defense-in-depth: Deny .git everywhere (including nested submodules)
+        # and sensitive credential stores. Placed after workspace allow rules.
+        profile.append("(deny file-read* file-write*")
+        profile.append('    (regex #"(^|/)\\.git(/|$)")')
+        for h in sorted(home_paths):
+            escaped_h = self._escape_seatbelt_path(h)
+            profile.append(f'    (subpath "{escaped_h}/.ssh")')
+            profile.append(f'    (subpath "{escaped_h}/.aws")')
+            profile.append(f'    (subpath "{escaped_h}/.config")')
+            profile.append(f'    (subpath "{escaped_h}/.kube")')
+            profile.append(f'    (subpath "{escaped_h}/.gnupg")')
+        profile.append(")")
+
         if not policy.allow_network:
             profile.append("(deny network*)")
 
@@ -185,12 +199,16 @@ class MacOSSandboxBackend(SandboxBackend):
             pass
 
         try:
+            exec_token = f"velix_exec_{uuid.uuid4().hex}"
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
                 "HOME": os.environ.get("HOME", policy.workspace_root.as_posix()),
                 "USER": os.environ.get("USER", "nobody"),
             }
-            env.update(policy.env)
+            if policy.env:
+                env.update(policy.env)
+            # Enforce internally generated execution token: cannot be overwritten by policy.env
+            env["VELIX_EXECUTION_TOKEN"] = exec_token
 
             sandbox_cmd = ["sandbox-exec", "-f", profile_path, *command]
 
@@ -305,6 +323,25 @@ class MacOSSandboxBackend(SandboxBackend):
                 # 4. Terminate the root process group as a whole
                 with contextlib.suppress(OSError):
                     os.killpg(root_pid, signal.SIGKILL)  # type: ignore[attr-defined]
+
+                # 5. Token-based sweep for detached setsid() descendants adopted by launchd (PID 1)
+                try:
+                    res_ps = subprocess.run(
+                        ["ps", "-u", str(os.getuid()), "-Eww", "-o", "pid,command"],
+                        capture_output=True,
+                        text=True,
+                        timeout=1.5,
+                    )
+                    for line in res_ps.stdout.splitlines():
+                        if exec_token in line:
+                            parts = line.strip().split(None, 1)
+                            if parts and parts[0].isdigit():
+                                orphan_pid = int(parts[0])
+                                if orphan_pid > 1 and orphan_pid != os.getpid():
+                                    with contextlib.suppress(OSError):
+                                        os.kill(orphan_pid, signal.SIGKILL)
+                except Exception:
+                    pass
 
             timeout_expired = False
             try:

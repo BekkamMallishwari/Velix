@@ -19,9 +19,8 @@ class FakeProvider:
 
     def generate(self, messages: list[Any], tools: Any = None) -> AgentResponse:
         content = messages[-1].content
-        if isinstance(content, list) and len(content) > 0:
-            if hasattr(content[0], "text"):
-                self.prompts.append(content[0].text)
+        if isinstance(content, list) and len(content) > 0 and hasattr(content[0], "text"):
+            self.prompts.append(content[0].text)
 
         if self.call_count < len(self.responses):
             resp = self.responses[self.call_count]
@@ -31,9 +30,11 @@ class FakeProvider:
 
 
 @patch("velix_agent.providers.factory.get_provider")
-def test_e2e_autonomous_pipeline(mock_get_provider: Any, tmp_path: Path, monkeypatch: Any) -> None:
+def test_e2e_autonomous_pipeline(
+    mock_get_provider: Any, tmp_path: Path, monkeypatch: Any
+) -> None:
     # 1. Use pytest tmp_path
-    # 2. Use monkeypatch.chdir(tmp_path) so the real Runtime operates entirely inside the temporary workspace.
+    # 2. Use monkeypatch.chdir(tmp_path) so the real Runtime operates inside the temp workspace.
     monkeypatch.chdir(tmp_path)
 
     # Fake a planner JSON response
@@ -61,7 +62,13 @@ def test_e2e_autonomous_pipeline(mock_get_provider: Any, tmp_path: Path, monkeyp
         AgentResponse(
             text="",
             status="success",
-            tool_calls=[ToolCallPart(tool_name="run_command", args={"command": ["sh", "-c", "echo 'command not found' >&2 && exit 1"]}, id="call_1")],
+            tool_calls=[
+                ToolCallPart(
+                    tool_name="run_command",
+                    args={"command": ["sh", "-c", "echo 'command not found' >&2 && exit 1"]},
+                    id="call_1",
+                )
+            ],
         ),
 
         # Response 3: Agent Attempt 2 (sees retry_context) -> execute real tool
@@ -69,7 +76,13 @@ def test_e2e_autonomous_pipeline(mock_get_provider: Any, tmp_path: Path, monkeyp
         AgentResponse(
             text="",
             status="success",
-            tool_calls=[ToolCallPart(tool_name="write_file", args={"file_path": "success.txt", "content": "fixed"}, id="call_2")],
+            tool_calls=[
+                ToolCallPart(
+                    tool_name="write_file",
+                    args={"file_path": "success.txt", "content": "fixed"},
+                    id="call_2",
+                )
+            ],
         ),
 
         # Response 4: Agent finalization -> "done"
@@ -77,7 +90,9 @@ def test_e2e_autonomous_pipeline(mock_get_provider: Any, tmp_path: Path, monkeyp
     ])
     mock_get_provider.return_value = provider
 
-    # 7. Use the REAL: Runtime, TaskPlanner, AutonomousCodingLoop, OrchestratorController, CodingAgent, Agent, ToolRegistry, tools, SandboxManager, ResultAnalyzer
+    # 7. Use the REAL: Runtime, TaskPlanner, AutonomousCodingLoop,
+    # OrchestratorController, CodingAgent, Agent, ToolRegistry,
+    # tools, SandboxManager, ResultAnalyzer
     # Create real runtime inside the tmp_path
     runtime = Runtime.create()
 

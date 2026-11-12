@@ -30,20 +30,19 @@ env/
 .DS_Store
 Thumbs.db
 
-# Testing
+# Testing and coverage
 .coverage
+.coverage.*
 htmlcov/
+cov.xml
+coverage.xml
 .pytest_cache/
+pytest-of-*/
 
-# mypy
+# Type checking and linting caches
 .mypy_cache/
-
-# Ruff
 .ruff_cache/
 
-# uv
-uv.lock
-
-# Memory
-.velix/memory.db
-.velix/memory.db-*
+# VelixAgent memory and runtime artifacts
+.velix/
+.velix_tmp_*

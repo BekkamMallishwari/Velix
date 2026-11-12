@@ -55,7 +55,10 @@ class CodingAgent:
                         exit_code=1,
                     )
                     return StepExecutionResult(
-                        step_id=step.step_id, analysis=analysis, error=res.error, tool_call_count=tool_call_count
+                        step_id=step.step_id,
+                        analysis=analysis,
+                        error=res.error,
+                        tool_call_count=tool_call_count,
                     )
                 else:
                     analysis = AnalysisResult(
@@ -68,7 +71,10 @@ class CodingAgent:
                         exit_code=0,
                     )
                     return StepExecutionResult(
-                        step_id=step.step_id, analysis=analysis, output_context=res.text or "", tool_call_count=tool_call_count
+                        step_id=step.step_id,
+                        analysis=analysis,
+                        output_context=res.text or "",
+                        tool_call_count=tool_call_count,
                     )
 
             # Check if tools were executed this turn
@@ -89,7 +95,10 @@ class CodingAgent:
                                 exit_code=1,
                             )
                             return StepExecutionResult(
-                                step_id=step.step_id, analysis=analysis, error=part.error, tool_call_count=tool_call_count
+                                step_id=step.step_id,
+                                analysis=analysis,
+                                error=part.error,
+                                tool_call_count=tool_call_count,
                             )
 
                         # Check sandbox tool execution status
@@ -120,4 +129,9 @@ class CodingAgent:
             timeout=True,
             exit_code=-1,
         )
-        return StepExecutionResult(step_id=step.step_id, analysis=analysis, error="Timeout", tool_call_count=tool_call_count)
+        return StepExecutionResult(
+            step_id=step.step_id,
+            analysis=analysis,
+            error="Timeout",
+            tool_call_count=tool_call_count,
+        )

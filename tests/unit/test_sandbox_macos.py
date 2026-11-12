@@ -444,3 +444,139 @@ def test_macos_detached_child_cleanup_on_timeout(
         os.kill(child_pid, signal.SIGKILL)
 
     assert not alive, "Detached setsid() child survived timeout termination!"
+
+
+def test_macos_double_fork_setsid_cleanup_on_normal_exit(
+    macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
+) -> None:
+    """Verify that a double-forked setsid() descendant adopted by launchd (PID 1)
+    is terminated even when the parent command exits normally with exit_code 0.
+    """
+    import signal
+    import sys
+    import time
+
+    pid_file = policy.workspace_root / f"double_fork_{os.getpid()}.pid"
+    pid_file.unlink(missing_ok=True)
+
+    script = (
+        "import os, sys, time\n"
+        "pid1 = os.fork()\n"
+        "if pid1 == 0:\n"
+        "    os.setsid()\n"
+        "    pid2 = os.fork()\n"
+        "    if pid2 == 0:\n"
+        f"        with open({str(pid_file)!r}, 'w') as f:\n"
+        "            f.write(str(os.getpid()))\n"
+        "        time.sleep(30)\n"
+        "        sys.exit(0)\n"
+        "    sys.exit(0)\n"
+        "os.waitpid(pid1, 0)\n"
+        "sys.stdout.write('parent finished\\n')\n"
+        "sys.exit(0)\n"
+    )
+
+    t0 = time.time()
+    try:
+        res = macos_backend.execute([sys.executable, "-c", script], policy, timeout=10)
+        elapsed = time.time() - t0
+
+        assert res.exit_code == 0
+        assert "parent finished" in res.stdout
+        assert elapsed < 5.0
+        assert pid_file.exists()
+
+        child_pid = int(pid_file.read_text().strip())
+        assert child_pid > 1
+
+        time.sleep(0.3)
+        try:
+            os.kill(child_pid, 0)
+            is_alive = True
+        except OSError:
+            is_alive = False
+
+        if is_alive:
+            with contextlib.suppress(OSError):
+                os.kill(child_pid, signal.SIGKILL)
+
+        assert not is_alive, (
+            f"Double-forked setsid() child PID {child_pid} survived normal sandbox completion!"
+        )
+    finally:
+        pid_file.unlink(missing_ok=True)
+
+
+def test_macos_execution_token_cannot_be_overridden_by_policy_env(
+    macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
+) -> None:
+    """Verify that policy.env cannot overwrite the internally generated VELIX_EXECUTION_TOKEN."""
+    malicious_token = "attacker_spoofed_token_12345"
+    policy.env = {"VELIX_EXECUTION_TOKEN": malicious_token}
+
+    res = macos_backend.execute(
+        [sys.executable, "-c", "import os; print(os.environ.get('VELIX_EXECUTION_TOKEN'))"],
+        policy,
+    )
+    assert res.exit_code == 0
+    token_in_env = res.stdout.strip()
+    assert token_in_env != malicious_token
+    assert token_in_env.startswith("velix_exec_")
+
+
+def test_macos_detached_child_clearing_env_terminated(
+    macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
+) -> None:
+    """Verify that a double-forked setsid() descendant that clears its environment
+    is still discovered and terminated via the token-based sweep.
+    """
+    import signal
+    import time
+
+    pid_file = policy.workspace_root / f"cleared_env_{os.getpid()}.pid"
+    pid_file.unlink(missing_ok=True)
+
+    script = (
+        "import os, sys, time\n"
+        "pid1 = os.fork()\n"
+        "if pid1 == 0:\n"
+        "    os.setsid()\n"
+        "    pid2 = os.fork()\n"
+        "    if pid2 == 0:\n"
+        "        os.environ.clear()\n"
+        f"        with open({str(pid_file)!r}, 'w') as f:\n"
+        "            f.write(str(os.getpid()))\n"
+        "        time.sleep(30)\n"
+        "        sys.exit(0)\n"
+        "    sys.exit(0)\n"
+        "os.waitpid(pid1, 0)\n"
+        "sys.stdout.write('parent finished\\n')\n"
+        "sys.exit(0)\n"
+    )
+
+    try:
+        res = macos_backend.execute([sys.executable, "-c", script], policy, timeout=10)
+        assert res.exit_code == 0
+        assert "parent finished" in res.stdout
+        assert pid_file.exists()
+
+        child_pid = int(pid_file.read_text().strip())
+        assert child_pid > 1
+
+        time.sleep(0.3)
+        try:
+            os.kill(child_pid, 0)
+            is_alive = True
+        except OSError:
+            is_alive = False
+
+        if is_alive:
+            with contextlib.suppress(OSError):
+                os.kill(child_pid, signal.SIGKILL)
+
+        assert not is_alive, (
+            f"Double-forked setsid() child with cleared env PID {child_pid} "
+            "survived sandbox completion!"
+        )
+    finally:
+        pid_file.unlink(missing_ok=True)

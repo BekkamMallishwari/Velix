@@ -412,3 +412,95 @@ def test_edit_file_invalid_args(tmp_path):
     res6 = tool.execute(file_path="test.txt", old_text="", new_text="b")
     assert res6.status == "error"
     assert "Argument 'old_text' cannot be empty." in res6.error
+
+
+
+# --- Hardening regression tests ---
+
+
+def test_write_file_oversized_rejected(tmp_path):
+    """Write exceeding MAX_WRITE_SIZE must be rejected."""
+    from velix_agent.tools.write_file import MAX_WRITE_SIZE
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tool = WriteFileTool(workspace_root=workspace)
+
+    oversized = "A" * (MAX_WRITE_SIZE + 1)
+    res = tool.execute(file_path="big.txt", content=oversized)
+    assert res.status == "error"
+    assert "maximum write size" in res.error
+    assert not (workspace / "big.txt").exists()
+
+
+def test_write_file_at_limit_allowed(tmp_path):
+    """Write exactly at MAX_WRITE_SIZE must succeed."""
+    from velix_agent.tools.write_file import MAX_WRITE_SIZE
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tool = WriteFileTool(workspace_root=workspace)
+
+    content = "A" * MAX_WRITE_SIZE
+    res = tool.execute(file_path="limit.txt", content=content)
+    assert res.status == "success"
+    assert (workspace / "limit.txt").exists()
+
+
+def test_list_directory_hides_git(tmp_path):
+    """list_directory must not expose .git in its output."""
+    from velix_agent.tools.list_directory import ListDirectoryTool
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    (workspace / ".git" / "config").write_text("x")
+    (workspace / "src").mkdir()
+    (workspace / "README.md").write_text("hello")
+
+    tool = ListDirectoryTool(workspace_root=workspace)
+    res = tool.execute(dir_path=".")
+    assert res.status == "success"
+
+    names = {item["name"] for item in res.data["items"]}
+    assert ".git" not in names
+    assert "src" in names
+    assert "README.md" in names
+
+
+def test_read_file_null_byte_rejected(tmp_path):
+    """read_file must reject paths with null bytes."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "test.txt").write_text("content")
+
+    from velix_agent.tools.read_file import ReadFileTool
+
+    tool = ReadFileTool(workspace_root=workspace)
+    res = tool.execute(file_path="test\x00.txt")
+    assert res.status == "error"
+    assert "null bytes" in res.error
+
+
+def test_write_file_null_byte_rejected(tmp_path):
+    """write_file must reject paths with null bytes."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    tool = WriteFileTool(workspace_root=workspace)
+    res = tool.execute(file_path="test\x00.txt", content="hello")
+    assert res.status == "error"
+    assert "null bytes" in res.error
+
+
+def test_edit_file_null_byte_rejected(tmp_path):
+    """edit_file must reject paths with null bytes."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    tool = EditFileTool(workspace_root=workspace)
+    res = tool.execute(
+        file_path="test\x00.txt", old_text="a", new_text="b"
+    )
+    assert res.status == "error"
+    assert "null bytes" in res.error

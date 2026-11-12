@@ -1,8 +1,8 @@
 """Orchestrator controller layer."""
 
-from typing import Any, Optional, Protocol
+from typing import Any, Protocol
 
-from velix_agent.analysis.models import AnalysisResult, ResultClassification
+from velix_agent.analysis.models import ResultClassification
 from velix_agent.orchestrator.models import (
     OrchestratorContext,
     OrchestratorState,
@@ -14,7 +14,7 @@ from velix_agent.sandbox.manager import SandboxManager
 
 
 class StepExecutor(Protocol):
-    def execute_step(self, step: TaskStep, budget: Optional[Any] = None) -> StepExecutionResult: ...
+    def execute_step(self, step: TaskStep, budget: Any | None = None) -> StepExecutionResult: ...
 
 
 class OrchestratorController:
@@ -22,10 +22,10 @@ class OrchestratorController:
         self,
         plan: TaskPlan,
         executor: StepExecutor,
-        runtime_manager: Optional[RuntimeManager] = None,
-        sandbox_manager: Optional[SandboxManager] = None,
+        runtime_manager: RuntimeManager | None = None,
+        sandbox_manager: SandboxManager | None = None,
         max_step_retries: int = 2,
-        limits: Optional[Any] = None,
+        limits: Any | None = None,
     ) -> None:
         self.plan = plan
         self.executor = executor
@@ -52,7 +52,7 @@ class OrchestratorController:
         """Cancel execution of the plan."""
         self.context.orchestrator_state = OrchestratorState.CANCELLED
 
-    def get_next_step(self) -> Optional[TaskStep]:
+    def get_next_step(self) -> TaskStep | None:
         """Determine the next step to execute based on dependencies and completion state."""
         if self.context.orchestrator_state in (
             OrchestratorState.FAILED,
@@ -105,11 +105,7 @@ class OrchestratorController:
             if caps.network_isolation == "SUPPORTED":
                 available.add("network_isolation")
 
-        for cap in step.required_capabilities:
-            if cap.lower() not in available:
-                return False
-
-        return True
+        return all(cap.lower() in available for cap in step.required_capabilities)
 
     def step(self) -> None:
         """Execute one step of the orchestrator."""
@@ -200,7 +196,7 @@ class OrchestratorController:
             self._block_step(step)
         elif cls in (ResultClassification.RETRYABLE_FAILURE, ResultClassification.TIMEOUT):
             attempts = self.context.step_attempts.get(step.step_id, 0)
-            # attempts includes initial attempt. So attempts <= max_step_retries + 1 (i.e. 1 initial + max retries)
+            # attempts includes initial attempt: attempts <= max_step_retries + 1
             if attempts <= self.max_step_retries:
                 self.context.orchestrator_state = OrchestratorState.RETRYING
                 step.status = StepStatus.READY

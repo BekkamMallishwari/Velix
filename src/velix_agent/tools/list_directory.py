@@ -7,6 +7,9 @@ from velix_agent.tools.base import Tool, ToolResult
 
 MAX_ITEMS = 1000
 
+# Entries hidden from directory listings for security.
+_HIDDEN_ENTRIES = {".git"}
+
 
 class ListDirectoryTool(Tool):
     """Tool for listing directory contents within the allowed workspace."""
@@ -63,6 +66,9 @@ class ListDirectoryTool(Tool):
             items: list[dict[str, str]] = []
             has_more = False
             for item in target_path.iterdir():
+                # Hide protected entries from listings
+                if item.name in _HIDDEN_ENTRIES:
+                    continue
                 if len(items) >= MAX_ITEMS:
                     has_more = True
                     break

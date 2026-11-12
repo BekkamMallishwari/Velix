@@ -4,9 +4,12 @@ Uses platformdirs for OS-appropriate application directories and pathlib
 for safe, portable path construction. Never hardcodes user-specific paths.
 """
 
+import logging
 from pathlib import Path
 
 import platformdirs
+
+logger = logging.getLogger("velix_agent.utils.paths")
 
 APP_NAME = "velix-agent"
 APP_AUTHOR = "VelixAgent"
@@ -63,42 +66,86 @@ def resolve_safe_path(
 
     Raises PermissionError if the path violates security boundaries.
     """
-    workspace = Path(workspace_root).resolve()
+    try:
+        workspace = Path(workspace_root).resolve()
+    except (OSError, RuntimeError) as e:
+        raise PermissionError(
+            f"Access denied: cannot resolve workspace root '{workspace_root}': {e}"
+        ) from e
+    raw = str(target_path)
+
+    # 0. Null-byte injection check
+    if "\x00" in raw:
+        raise PermissionError(
+            "Access denied: path contains null bytes."
+        )
+
     path = Path(target_path)
 
     if not path.is_absolute():
         path = workspace / path
 
-    resolved_path = path.resolve()
+    try:
+        resolved_path = path.resolve()
+    except (OSError, RuntimeError) as e:
+        raise PermissionError(
+            f"Access denied: cannot resolve target path '{target_path}': {e}"
+        ) from e
 
     # 1. Workspace boundary check
     if not resolved_path.is_relative_to(workspace):
-        raise PermissionError(f"Access denied: {target_path} is outside the allowed workspace.")
+        raise PermissionError(
+            f"Access denied: {target_path} is outside "
+            "the allowed workspace."
+        )
 
     # 2. .git protection
     if ".git" in resolved_path.parts:
-        raise PermissionError("Access denied: Cannot access protected .git paths.")
+        raise PermissionError(
+            "Access denied: Cannot access protected .git paths."
+        )
 
-    # 3. Sensitive directories protection (explicit block just in case workspace allows it)
-    sensitive_paths = [
-        Path.home() / ".ssh",
-        Path.home() / ".aws",
-        Path.home() / ".config",
+    # 3. Sensitive directories protection
+    _SENSITIVE_DIRS = (
+        ".ssh",
+        ".aws",
+        ".kube",
+        ".gnupg",
+        ".gpg",
+        ".azure",
+        ".docker",
+        ".password-store",
+        ".config",
+    )
+    sensitive_paths: list[Path] = []
+
+    home = Path.home()
+    for s in _SENSITIVE_DIRS:
+        sensitive_paths.append(home / s)
+
+    sensitive_paths.extend([
         Path("/etc/passwd"),
         Path("/private/etc/passwd"),
         Path("/private/etc/master.passwd"),
-    ]
+    ])
 
     for sensitive in sensitive_paths:
         try:
             resolved_sensitive = sensitive.resolve()
-            if resolved_path == resolved_sensitive or resolved_path.is_relative_to(
-                resolved_sensitive
+            if (
+                resolved_path == resolved_sensitive
+                or resolved_path.is_relative_to(resolved_sensitive)
             ):
                 raise PermissionError(
-                    f"Access denied: Path intersects with sensitive location {sensitive}"
+                    "Access denied: Path intersects with "
+                    f"sensitive location {sensitive}"
                 )
+        except PermissionError:
+            raise
         except Exception:
-            pass
+            logger.debug(
+                "Could not resolve sensitive path %s, skipping",
+                sensitive,
+            )
 
     return resolved_path

@@ -5,6 +5,9 @@ from typing import Any
 
 from velix_agent.tools.base import Tool, ToolResult
 
+# 10 MB write limit to prevent disk exhaustion
+MAX_WRITE_SIZE = 10 * 1024 * 1024
+
 
 class WriteFileTool(Tool):
     """Tool for writing files securely within the allowed workspace."""
@@ -56,6 +59,15 @@ class WriteFileTool(Tool):
             return ToolResult(status="error", error="Argument 'content' must be a string.")
         if not isinstance(file_path_str, str):
             return ToolResult(status="error", error="Argument 'file_path' must be a string.")
+
+        if len(content.encode("utf-8")) > MAX_WRITE_SIZE:
+            return ToolResult(
+                status="error",
+                error=(
+                    f"Content exceeds maximum write size of "
+                    f"{MAX_WRITE_SIZE} bytes."
+                ),
+            )
 
         try:
             from velix_agent.utils.paths import resolve_safe_path

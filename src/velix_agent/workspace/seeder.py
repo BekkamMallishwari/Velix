@@ -9,13 +9,16 @@ traversals.
 
 from __future__ import annotations
 
+import contextlib
+import fnmatch
 import os
 import shutil
 import stat
 import tempfile
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
-from typing import IO, Callable, Optional
+from typing import IO, Any
 
 from velix_agent.core.logging import get_logger
 from velix_agent.workspace.models import (
@@ -32,6 +35,65 @@ DEFAULT_MAX_BYTES: int = 2 * 1024 * 1024 * 1024  # 2 GiB
 
 _GIT_EXACT: str = ".git"
 _GIT_CASEFOLD: str = ".git"
+
+DEFAULT_EXCLUDED_DIRS: set[str] = {
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    ".tox",
+    "dist",
+    "build",
+    ".ssh",
+    ".aws",
+    ".kube",
+    ".gnupg",
+    ".gpg",
+    ".azure",
+    ".docker",
+    ".password-store",
+    ".config",
+}
+
+DEFAULT_EXCLUDED_FILE_PATTERNS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    ".netrc",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "*.pem",
+    "*.key",
+    "*.pyc",
+    "*.pyo",
+    "*.pyd",
+)
+
+
+def is_excluded_dir(name: str) -> bool:
+    """Return True if directory should be excluded from shadow workspace seeding."""
+    if is_git_name(name):
+        return True
+    lower = name.lower()
+    return lower in DEFAULT_EXCLUDED_DIRS or lower.endswith(".egg-info")
+
+
+def is_excluded_file(name: str) -> bool:
+    """Return True if file should be excluded from shadow workspace seeding."""
+    if is_git_name(name):
+        return True
+    lower = name.lower()
+    if lower in DEFAULT_EXCLUDED_DIRS:
+        return True
+    return any(fnmatch.fnmatch(lower, pat) for pat in DEFAULT_EXCLUDED_FILE_PATTERNS)
+
 
 
 def reliable_rmtree(root: Path | str) -> bool:
@@ -184,8 +246,8 @@ def safe_open_regular(
     workspace_root: Path,
     rel_path_str: str,
     *,
-    workspace_root_fd: Optional[int] = None,
-    pre_open_hook: Optional[Callable[[str], None]] = None,
+    workspace_root_fd: int | None = None,
+    pre_open_hook: Callable[[str], None] | None = None,
 ) -> tuple[IO[bytes], os.stat_result]:
     """
     Open a regular file securely using directory-FD-relative traversal and
@@ -232,12 +294,14 @@ def safe_open_regular(
             pre_open_hook(rel_path_str)
 
         current_dfd = root_fd
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         for part in parts[:-1]:
-            next_dfd = os.open(
-                part,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-                dir_fd=current_dfd,
-            )
+            next_dfd = os.open(part, dir_flags, dir_fd=current_dfd)
             close_stack.append(next_dfd)
             st_dir = os.fstat(next_dfd)
             if not stat.S_ISDIR(st_dir.st_mode):
@@ -253,22 +317,20 @@ def safe_open_regular(
         try:
             st_file = os.fstat(file_fd)
             if not stat.S_ISREG(st_file.st_mode):
-                raise OSError(f"Path {rel_path_str!r} is not a regular file (st_mode=0o{st_file.st_mode:o})")
+                raise OSError(
+                    f"Path {rel_path_str!r} is not a regular file (st_mode=0o{st_file.st_mode:o})"
+                )
             file_obj = os.fdopen(file_fd, "rb")
         except Exception:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(file_fd)
-            except OSError:
-                pass
             raise
 
         return file_obj, st_file
     finally:
         for fd in close_stack:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
 
 
 def copy_regular_file(
@@ -279,9 +341,9 @@ def copy_regular_file(
     chunk_size: int = 65536,
     max_bytes: int = DEFAULT_MAX_BYTES,
     bytes_already_copied: int = 0,
-    workspace_root_fd: Optional[int] = None,
-    pre_open_hook: Optional[Callable[[str], None]] = None,
-    pre_chunk_hook: Optional[Callable[[str], None]] = None,
+    workspace_root_fd: int | None = None,
+    pre_open_hook: Callable[[str], None] | None = None,
+    pre_chunk_hook: Callable[[str], None] | None = None,
 ) -> int:
     """
     Copy workspace_root/rel_path_str -> dst using directory-FD-relative
@@ -345,16 +407,12 @@ def copy_regular_file(
                 )
     except BaseException:
         if dst.exists() or dst.is_symlink():
-            try:
+            with contextlib.suppress(OSError):
                 dst.unlink()
-            except OSError:
-                pass
         raise
 
-    try:
+    with contextlib.suppress(OSError):
         shutil.copystat(str(workspace_root / rel_path_str), str(dst), follow_symlinks=False)
-    except OSError:
-        pass
     return bytes_written
 
 
@@ -363,9 +421,9 @@ def seed_shadow(
     *,
     max_files: int = DEFAULT_MAX_FILES,
     max_bytes: int = DEFAULT_MAX_BYTES,
-    tmp_dir: Optional[Path] = None,
-    _pre_open_hook: Optional[Callable[[str], None]] = None,
-    _pre_chunk_hook: Optional[Callable[[str], None]] = None,
+    tmp_dir: Path | None = None,
+    _pre_open_hook: Callable[[str], None] | None = None,
+    _pre_chunk_hook: Callable[[str], None] | None = None,
 ) -> SeedResult:
     """
     Create a shadow copy of workspace_root in a fresh temporary directory.
@@ -406,8 +464,8 @@ def _seed_inner(
     result: SeedResult,
     max_files: int,
     max_bytes: int,
-    _pre_open_hook: Optional[Callable[[str], None]] = None,
-    _pre_chunk_hook: Optional[Callable[[str], None]] = None,
+    _pre_open_hook: Callable[[str], None] | None = None,
+    _pre_chunk_hook: Callable[[str], None] | None = None,
 ) -> None:
     """Core traversal and copy logic."""
     root_fd = os.open(
@@ -423,10 +481,14 @@ def _seed_inner(
             symlink_dirs: list[str] = []
             for dname in list(dirs):
                 d_abs = root_abs / dname
+                rel_p = str(rel_root / dname) if str(rel_root) != "." else dname
                 if is_git_name(dname):
-                    rel_p = str(rel_root / dname) if str(rel_root) != "." else dname
                     result.errors.append(
                         SeedError(rel_p, SeedErrorKind.GIT_EXCLUDED, f"Excluded: {dname!r}")
+                    )
+                elif is_excluded_dir(dname):
+                    result.errors.append(
+                        SeedError(rel_p, SeedErrorKind.PATH_EXCLUDED, f"Excluded: {dname!r}")
                     )
                 elif d_abs.is_symlink():
                     symlink_dirs.append(dname)
@@ -438,10 +500,8 @@ def _seed_inner(
             if str(rel_root) != ".":
                 shadow_dir = shadow_root / rel_root
                 shadow_dir.mkdir(parents=True, exist_ok=True)
-                try:
+                with contextlib.suppress(OSError):
                     shutil.copystat(str(root_abs), str(shadow_dir), follow_symlinks=False)
-                except OSError:
-                    pass
                 result.dirs_created += 1
                 result.files_copied += 1
                 if result.files_copied > max_files:
@@ -474,6 +534,13 @@ def _seed_inner(
                 if is_git_name(name):
                     result.errors.append(
                         SeedError(rel_path_str, SeedErrorKind.GIT_EXCLUDED,
+                                  f"Excluded file named {name!r}")
+                    )
+                    continue
+
+                if is_excluded_file(name):
+                    result.errors.append(
+                        SeedError(rel_path_str, SeedErrorKind.PATH_EXCLUDED,
                                   f"Excluded file named {name!r}")
                     )
                     continue
@@ -547,7 +614,5 @@ def _seed_inner(
                         f"max_files={max_files} exceeded at {rel_path_str}"
                     )
     finally:
-        try:
+        with contextlib.suppress(OSError):
             os.close(root_fd)
-        except OSError:
-            pass

@@ -1,15 +1,16 @@
 """Workspace models and configuration for isolated shadow execution."""
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 
 from velix_agent.core.errors import VelixError
 
 
-class SeedErrorKind(str, Enum):
+class SeedErrorKind(StrEnum):
     """Classification of non-fatal errors or skips during seeding."""
     GIT_EXCLUDED = "git_excluded"
+    PATH_EXCLUDED = "path_excluded"
     SYMLINK_ESCAPING = "symlink_escaping"
     SYMLINK_LOOP = "symlink_loop"
     SPECIAL_FILE = "special_file"
@@ -62,3 +63,70 @@ class SeedingFailedError(VelixError):
     def __init__(self, message: str, errors: list[SeedError] | None = None) -> None:
         super().__init__(message)
         self.errors = errors or []
+
+
+class FileChangeType(StrEnum):
+    """Type of file modification between original and shadow workspace."""
+    ADDED = "added"
+    MODIFIED = "modified"
+    DELETED = "deleted"
+
+
+@dataclass
+class FileDiff:
+    """Diff information for a single changed file."""
+    rel_path: str
+    change_type: FileChangeType
+    is_binary: bool = False
+    diff_text: str = ""
+    old_size: int = 0
+    new_size: int = 0
+
+
+@dataclass
+class WorkspaceDiff:
+    """Collection of diffs across all modified files in a workspace."""
+    changes: list[FileDiff] = field(default_factory=list)
+
+    @property
+    def added_count(self) -> int:
+        return sum(1 for c in self.changes if c.change_type == FileChangeType.ADDED)
+
+    @property
+    def modified_count(self) -> int:
+        return sum(1 for c in self.changes if c.change_type == FileChangeType.MODIFIED)
+
+    @property
+    def deleted_count(self) -> int:
+        return sum(1 for c in self.changes if c.change_type == FileChangeType.DELETED)
+
+    def has_changes(self) -> bool:
+        return len(self.changes) > 0
+
+    def summary(self) -> str:
+        parts: list[str] = []
+        if self.added_count:
+            parts.append(f"+{self.added_count} added")
+        if self.modified_count:
+            parts.append(f"~{self.modified_count} modified")
+        if self.deleted_count:
+            parts.append(f"-{self.deleted_count} deleted")
+        return ", ".join(parts) if parts else "No changes"
+
+
+@dataclass
+class ApplyResult:
+    """Outcome of applying shadow changes to host repository."""
+    success: bool
+    applied_files: list[str] = field(default_factory=list)
+    rolled_back: bool = False
+    error: str | None = None
+    message: str = ""
+
+
+class ConflictError(VelixError):
+    """Raised when host files were modified concurrently preventing safe apply."""
+
+
+class ApplyFailedError(VelixError):
+    """Raised when change application failed and was rolled back."""

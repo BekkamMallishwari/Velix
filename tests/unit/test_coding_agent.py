@@ -1,12 +1,10 @@
 """Tests for CodingAgent boundary."""
 
 from typing import Any
-import pytest
 
 from velix_agent.analysis.models import ResultClassification
-from velix_agent.core.agent import Agent
 from velix_agent.core.coding_agent import CodingAgent
-from velix_agent.core.message import Message, TextPart, ToolResultPart
+from velix_agent.core.message import Message, ToolResultPart
 from velix_agent.core.response import AgentResponse
 from velix_agent.planning.models import TaskStep
 

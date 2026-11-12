@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Optional
 
 from velix_agent.core.agent import Agent
 from velix_agent.core.coding_agent import CodingAgent
@@ -19,8 +18,8 @@ logger = get_logger("application")
 # ---------------------------------------------------------------------------
 
 # The callback receives (phase, detail) where:
-#   phase  – a short machine-readable label, e.g. "planning", "step", "done"
-#   detail – a human-readable description, e.g. "Analyzing task…"
+#   phase  - a short machine-readable label, e.g. "planning", "step", "done"
+#   detail - a human-readable description, e.g. "Analyzing task..."
 ProgressCallback = Callable[[str, str], None]
 
 
@@ -38,7 +37,7 @@ class AutonomousCodingLoop:
     def run(
         self,
         user_request: str,
-        on_progress: Optional[ProgressCallback] = None,
+        on_progress: ProgressCallback | None = None,
     ) -> OrchestratorState:
         """Run the autonomous loop for the given request.
 
@@ -125,10 +124,13 @@ class AutonomousCodingLoop:
                 saved_registry = self.agent.tool_registry
                 saved_cwd = self.agent.cwd
                 try:
+                    mem_store = (
+                        self.agent.memory_manager.store if self.agent.memory_manager else None
+                    )
                     self.agent.tool_registry = create_default_tool_registry(
                         workspace_root=shadow_root,
                         sandbox_manager=self.planner.sandbox_manager,
-                        memory_store=self.agent.memory_manager.store if self.agent.memory_manager else None,
+                        memory_store=mem_store,
                     )
                     self.agent.cwd = shadow_root
                     self._run_controller(controller, _step_observer)

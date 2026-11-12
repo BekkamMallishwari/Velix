@@ -1,7 +1,6 @@
 """Tests for CLI integration with AutonomousCodingLoop."""
 
-import pytest
-from unittest.mock import MagicMock, patch, ANY
+from unittest.mock import ANY, MagicMock, patch
 
 from typer.testing import CliRunner
 

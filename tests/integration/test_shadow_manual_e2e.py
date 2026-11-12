@@ -9,8 +9,6 @@ against it with a mock tool invocation, and verifies:
   4. Cleanup also occurs on exception.
 """
 import hashlib
-import os
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -87,11 +85,13 @@ class TestShadowManualE2E:
 
         shadow_root_path: Path | None = None
 
-        with pytest.raises(RuntimeError, match="simulated agent crash"):
-            with ShadowWorkspaceSession(project) as shadow_root:
-                shadow_root_path = shadow_root
-                (shadow_root / "partial_work.txt").write_text("incomplete\n")
-                raise RuntimeError("simulated agent crash")
+        with (
+            pytest.raises(RuntimeError, match="simulated agent crash"),
+            ShadowWorkspaceSession(project) as shadow_root,
+        ):
+            shadow_root_path = shadow_root
+            (shadow_root / "partial_work.txt").write_text("incomplete\n")
+            raise RuntimeError("simulated agent crash")
 
         assert shadow_root_path is not None
         assert not shadow_root_path.exists(), "Shadow not cleaned up after exception"
@@ -140,7 +140,7 @@ class TestShadowManualE2E:
         _create_sample_project(project)
 
         session = ShadowWorkspaceSession(project)
-        with session as shadow_root:
+        with session:
             assert session.seed_result is not None
             assert session.seed_result.files_copied >= 5  # at least our 5 files
             assert session.seed_result.bytes_copied > 0

@@ -169,3 +169,23 @@ def test_add_tool_result_message_preserves_fields() -> None:
     assert err_part.tool_name == "network_fetch"
     assert err_part.data is None
     assert err_part.error == "timeout"
+
+
+def test_set_messages_replaces_all_messages() -> None:
+    """set_messages should completely replace previous messages with the provided list."""
+    from velix_agent.core.message import Message
+
+    ctx = ConversationContext(system_message="Initial system")
+    ctx.add_user_message("Old question")
+    assert len(ctx.get_messages()) == 2
+
+    new_messages = [
+        Message(role="system", content="Compacted summary"),
+        Message(role="user", content="Current prompt"),
+    ]
+    ctx.set_messages(new_messages)
+
+    current = ctx.get_messages()
+    assert len(current) == 2
+    assert current[0].content[0].text == "Compacted summary"
+    assert current[1].content[0].text == "Current prompt"

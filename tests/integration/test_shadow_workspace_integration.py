@@ -2,7 +2,8 @@
 Integration tests proving shadow workspace isolation in VelixAgent.
 
 Verifies:
-1. File tools (write_file, edit_file) modify only the shadow tree and leave the host workspace untouched.
+1. File tools (write_file, edit_file) modify only the shadow tree and leave the host
+   workspace untouched.
 2. Shell commands executed via sandbox run within the shadow directory.
 3. Exceptions, cancellations, and step failures cleanly destroy the temporary shadow.
 4. Host .git directory metadata is completely isolated from the shadow workspace.
@@ -447,13 +448,12 @@ def test_seeding_mutation_or_read_failure_aborts_session_and_cleans_up(tmp_path)
             # Overwrite host file with a different size to trigger mutation detection
             (host_ws / "mutating.txt").write_text("MODIFIED_MID_COPY_LONGER_SIZE")
 
-    with pytest.raises(SeedingFailedError) as exc_info:
-        with ShadowWorkspaceSession(
-            host_ws,
-            tmp_dir=shadows_dir,
-            _pre_chunk_hook=chunk_hook,
-        ):
-            pass
+    with pytest.raises(SeedingFailedError) as exc_info, ShadowWorkspaceSession(
+        host_ws,
+        tmp_dir=shadows_dir,
+        _pre_chunk_hook=chunk_hook,
+    ):
+        pass
 
     assert "fatal error" in str(exc_info.value)
     fatal_kinds = [e.kind for e in exc_info.value.errors]
@@ -695,7 +695,11 @@ def test_e2e_sample_project_shadow_mode_enabled_isolation(tmp_path):
             tool_calls=[
                 ToolCallPart(
                     tool_name="edit_file",
-                    args={"file_path": "app.py", "old_text": "'initial'", "new_text": "'SHADOW_MUTATION'"},
+                    args={
+                        "file_path": "app.py",
+                        "old_text": "'initial'",
+                        "new_text": "'SHADOW_MUTATION'",
+                    },
                     id="call_2",
                 ),
             ],

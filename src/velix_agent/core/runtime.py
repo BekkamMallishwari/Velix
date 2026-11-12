@@ -11,12 +11,15 @@ engine, etc.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from velix_agent.core.application import AutonomousCodingLoop
     from velix_agent.planning.planner import TaskPlanner
+    from velix_agent.workspace.session import ShadowWorkspaceManager
 
 from rich.console import Console
 
@@ -33,14 +36,29 @@ class Runtime:
     config: VelixConfig
     console: Console = field(default_factory=Console)
     session: Session = field(default_factory=Session.create)
+    workspace_root: Path | str | None = None
     agent: Agent = field(init=False)
-    # Adding TYPE_CHECKING string annotations to avoid top-level cyclic imports
-    planner: "TaskPlanner" = field(init=False)
-    app_loop: "AutonomousCodingLoop" = field(init=False)
+    # Adding TYPE_CHECKING annotations to avoid top-level cyclic imports
+    planner: TaskPlanner = field(init=False)
+    app_loop: AutonomousCodingLoop = field(init=False)
+    shadow_manager: ShadowWorkspaceManager = field(init=False)
 
     def __post_init__(self) -> None:
-        import os
-        from pathlib import Path
+        if self.workspace_root is None:
+            self.workspace_root = Path(os.getcwd()).resolve()
+        else:
+            self.workspace_root = Path(self.workspace_root).resolve()
+        workspace_root = self.workspace_root
+
+        from velix_agent.workspace.session import ShadowWorkspaceManager
+
+        self.shadow_manager = ShadowWorkspaceManager(
+            self.workspace_root,
+            max_files=self.config.shadow_max_files,
+            max_bytes=self.config.shadow_max_bytes,
+        )
+        if self.config.use_shadow_workspace:
+            workspace_root = self.shadow_manager.create_shadow()
 
         from velix_agent.providers.factory import get_provider
         from velix_agent.sandbox.manager import SandboxManager
@@ -55,7 +73,6 @@ class Runtime:
         provider = get_provider(self.config)
 
         tool_registry = ToolRegistry()
-        workspace_root = Path(os.getcwd()).resolve()
 
         tool_registry.register(ReadFileTool(workspace_root=workspace_root))
         tool_registry.register(WriteFileTool(workspace_root=workspace_root))
@@ -91,6 +108,7 @@ class Runtime:
             config=self.config,
             memory_manager=memory_manager,
         )
+        self.agent.cwd = workspace_root
 
         from velix_agent.core.application import AutonomousCodingLoop
         from velix_agent.planning.planner import TaskPlanner
@@ -109,6 +127,15 @@ class Runtime:
             agent=self.agent,
             planner=self.planner,
         )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        object.__setattr__(self, name, value)
+        if name == "workspace_root" and value is not None:
+            try:
+                if hasattr(self, "shadow_manager") and self.shadow_manager is not None:
+                    self.shadow_manager.host_workspace = Path(value).resolve()
+            except Exception:
+                pass
 
     @property
     def debug(self) -> bool:

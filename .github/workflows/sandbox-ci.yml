@@ -1,3 +1,5 @@
+
+
 ---
 # yamllint disable rule:line-length
 name: Sandbox CI
@@ -98,37 +100,23 @@ jobs:
         run: |
           python -m pytest ${{ matrix.backend_test }} -v --tb=short
 
-      # Cross-platform sandbox tests (run on all platforms)
-      - name: Run cross-platform sandbox tests
+      # Complete test suite across the entire repository
+      - name: Run complete pytest suite
+        timeout-minutes: 10
         run: |
-          python -m pytest tests/unit/test_sandbox_cross_platform.py -v --tb=short
-
-      # Sandbox security tests (run on all platforms; platform capability skips apply)
-      - name: Run sandbox security tests
-        run: |
-          python -m pytest tests/sandbox/test_sandbox_security.py -v --tb=short
-
-      # Sandbox secrets integration tests (run on all platforms)
-      - name: Run sandbox secrets integration tests
-        run: |
-          python -m pytest tests/sandbox/test_sandbox_secrets_integration.py -v --tb=short
-
-      # Bounded sandbox stress tests (run on all platforms; POSIX-only tests skip on Windows)
-      - name: Run bounded sandbox stress tests
-        run: |
-          python -m pytest tests/sandbox/test_sandbox_stress.py -v --tb=short
+          python -m pytest tests/ -v --tb=short
 
       # Code quality checks
-      - name: Run Ruff
+      - name: Run Ruff (src and tests)
         run: |
-          ruff check tests/sandbox/
+          ruff check src tests
 
       - name: Run Mypy (POSIX)
         if: runner.os != 'Windows'
         run: |
-          mypy src/velix_agent/sandbox/
+          mypy src
 
       - name: Run Mypy (Windows)
         if: runner.os == 'Windows'
         run: |
-          mypy src/velix_agent/sandbox/ tests/unit/test_sandbox_windows.py --exclude "backends/macos\.py$"
+          mypy src --exclude "backends/macos\.py$"

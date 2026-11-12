@@ -1,11 +1,12 @@
 """Agent protection and safety components."""
 
 import json
-from typing import Any, Optional
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from velix_agent.core.message import Message, ToolCallPart
+
 
 @dataclass
 class ExecutionBudget:
@@ -13,7 +14,7 @@ class ExecutionBudget:
     max_tool_invocations: int = 50
     max_time_seconds: int = 900
     total_tool_calls: int = 0
-    start_time: Optional[float] = None
+    start_time: float | None = None
 
     def __post_init__(self) -> None:
         if self.start_time is None:
@@ -40,7 +41,7 @@ class RepeatedActionDetector:
         try:
             return json.dumps(args, sort_keys=True)
         except Exception:
-            # Fallback for non-serializable args. Use string representation, 
+            # Fallback for non-serializable args. Use string representation,
             # though it might not be deterministic for dict keys, it's a safe fallback.
             return str(args)
 
@@ -76,10 +77,13 @@ class RepeatedActionDetector:
         for msg in messages:
             if msg.role == "assistant" and isinstance(msg.content, list):
                 for part in msg.content:
-                    if isinstance(part, ToolCallPart) and part.id != target_call.id:
-                        if part.tool_name == target_call.tool_name:
-                            part_norm = cls._normalize_args(part.args)
-                            if part_norm == target_norm:
-                                count += 1
+                    if (
+                        isinstance(part, ToolCallPart)
+                        and part.id != target_call.id
+                        and part.tool_name == target_call.tool_name
+                    ):
+                        part_norm = cls._normalize_args(part.args)
+                        if part_norm == target_norm:
+                            count += 1
 
         return count >= limit
