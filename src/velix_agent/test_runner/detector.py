@@ -9,7 +9,7 @@ from pathlib import Path
 from velix_agent.test_runner.models import TestFramework
 
 
-def _find_workspace_python(workspace_root: Path) -> str:
+def find_workspace_python(workspace_root: Path) -> str:
     """Find the best python executable in or for the workspace."""
     for venv_name in [".venv", "venv"]:
         venv = workspace_root / venv_name
@@ -22,6 +22,9 @@ def _find_workspace_python(workspace_root: Path) -> str:
                 return str(win_bin)
 
     return shutil.which("python3") or shutil.which("python") or "python"
+
+
+_find_workspace_python = find_workspace_python
 
 
 def detect_test_framework(workspace_root: Path | str) -> tuple[TestFramework, list[str]]:
