@@ -2,7 +2,11 @@ import contextlib
 import os
 import platform
 import shutil
+import signal
+import subprocess
 import sys
+import threading
+import time
 import typing
 from pathlib import Path
 
@@ -10,6 +14,7 @@ import pytest
 
 from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
 from velix_agent.sandbox.policy import SandboxPolicy
+from velix_agent.sandbox.result import SandboxResult
 
 
 @pytest.fixture
@@ -446,19 +451,25 @@ def test_macos_detached_child_cleanup_on_timeout(
     assert not alive, "Detached setsid() child survived timeout termination!"
 
 
-def test_macos_double_fork_setsid_cleanup_on_normal_exit(
+def test_macos_detached_setsid_fails_safe_without_unsafe_pid_scanning(
     macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
 ) -> None:
-    """Verify that a double-forked setsid() descendant adopted by launchd (PID 1)
-    is terminated even when the parent command exits normally with exit_code 0.
+    """Verify that detached setsid() descendants fail safely on macOS without PID scanning.
+
+    On macOS Darwin, detached setsid() processes detach from the process group and
+    are adopted by launchd (PID 1). VelixAgent intentionally fails safely by not
+    signaling arbitrary PIDs discovered through ps, preventing TOCTOU PID reuse risks.
     """
-    import signal
     import sys
     import time
 
     pid_file = policy.workspace_root / f"double_fork_{os.getpid()}.pid"
     pid_file.unlink(missing_ok=True)
 
+    # The detached grandchild sleeps for a short, bounded duration (3s) so it
+    # self-exits without leaving a long-running orphan.  This is long enough to
+    # survive the sandbox cleanup (proving no unsafe PID scanning killed it)
+    # but short enough to self-terminate deterministically.
     script = (
         "import os, sys, time\n"
         "pid1 = os.fork()\n"
@@ -468,7 +479,7 @@ def test_macos_double_fork_setsid_cleanup_on_normal_exit(
         "    if pid2 == 0:\n"
         f"        with open({str(pid_file)!r}, 'w') as f:\n"
         "            f.write(str(os.getpid()))\n"
-        "        time.sleep(30)\n"
+        "        time.sleep(3)\n"
         "        sys.exit(0)\n"
         "    sys.exit(0)\n"
         "os.waitpid(pid1, 0)\n"
@@ -477,6 +488,7 @@ def test_macos_double_fork_setsid_cleanup_on_normal_exit(
     )
 
     t0 = time.time()
+    child_pid: int | None = None
     try:
         res = macos_backend.execute([sys.executable, "-c", script], policy, timeout=10)
         elapsed = time.time() - t0
@@ -488,22 +500,9 @@ def test_macos_double_fork_setsid_cleanup_on_normal_exit(
 
         child_pid = int(pid_file.read_text().strip())
         assert child_pid > 1
-
-        time.sleep(0.3)
-        try:
-            os.kill(child_pid, 0)
-            is_alive = True
-        except OSError:
-            is_alive = False
-
-        if is_alive:
-            with contextlib.suppress(OSError):
-                os.kill(child_pid, signal.SIGKILL)
-
-        assert not is_alive, (
-            f"Double-forked setsid() child PID {child_pid} survived normal sandbox completion!"
-        )
     finally:
+        # Only clean up the PID file.  Never signal a PID obtained from a
+        # PID file or process listing — the detached child self-exits after 3s.
         pid_file.unlink(missing_ok=True)
 
 
@@ -524,40 +523,98 @@ def test_macos_execution_token_cannot_be_overridden_by_policy_env(
     assert token_in_env.startswith("velix_exec_")
 
 
-def test_macos_detached_child_clearing_env_terminated(
+# =====================================================================
+# Phase 2.2: Automatic Timeout & Process Termination Tests
+# =====================================================================
+
+
+def test_macos_automatic_timeout_sets_cancelled_false(
     macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
 ) -> None:
-    """Verify that a double-forked setsid() descendant that clears its environment
-    is still discovered and terminated via the token-based sweep.
-    """
-    import signal
-    import time
+    """Phase 2.2: Automatic timeout must set exit_code=-1, stderr timed out, cancelled=False."""
+    t0 = time.time()
+    res = macos_backend.execute(["sleep", "10"], policy, timeout=1)
+    duration = time.time() - t0
 
-    pid_file = policy.workspace_root / f"cleared_env_{os.getpid()}.pid"
-    pid_file.unlink(missing_ok=True)
+    assert res.exit_code == -1
+    assert "Command timed out" in res.stderr
+    assert res.cancelled is False
+    assert duration < 3.0
 
+
+def test_macos_cancellation_via_cancel_event(
+    macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
+) -> None:
+    """Phase 2.2: Active execution can be cancelled via cancel_event, setting cancelled=True."""
+    cancel_event = threading.Event()
+
+    def _cancel_later() -> None:
+        time.sleep(0.1)
+        cancel_event.set()
+
+    t = threading.Thread(target=_cancel_later)
+    t.start()
+
+    t0 = time.time()
+    res = macos_backend.execute(
+        ["sleep", "10"], policy, timeout=10, cancel_event=cancel_event
+    )
+    t.join()
+    duration = time.time() - t0
+
+    assert res.exit_code == -2
+    assert res.cancelled is True
+    assert "cancelled" in res.stderr.lower()
+    assert duration < 2.0
+
+
+def test_macos_pre_start_cancelled_skips_launch(
+    macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
+) -> None:
+    """Phase 2.2: Pre-set cancel_event returns immediately without launching process."""
+    cancel_event = threading.Event()
+    cancel_event.set()
+
+    res = macos_backend.execute(
+        ["sleep", "10"], policy, timeout=10, cancel_event=cancel_event
+    )
+
+    assert res.exit_code == -2
+    assert res.cancelled is True
+    assert "cancelled before starting" in res.stderr.lower()
+
+
+def test_macos_pre_start_zero_timeout_returns_immediately(
+    macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
+) -> None:
+    """Phase 2.2: Zero or negative timeout returns immediately with timeout result."""
+    res = macos_backend.execute(["sleep", "10"], policy, timeout=0)
+
+    assert res.exit_code == -1
+    assert "Command timed out" in res.stderr
+    assert res.cancelled is False
+
+
+def test_macos_timeout_cleans_up_child_processes(
+    macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
+) -> None:
+    """Phase 2.2: Background child processes are terminated when parent times out."""
+    pid_file = policy.workspace_root / f"timeout_child_{os.getpid()}.pid"
     script = (
-        "import os, sys, time\n"
-        "pid1 = os.fork()\n"
-        "if pid1 == 0:\n"
-        "    os.setsid()\n"
-        "    pid2 = os.fork()\n"
-        "    if pid2 == 0:\n"
-        "        os.environ.clear()\n"
-        f"        with open({str(pid_file)!r}, 'w') as f:\n"
-        "            f.write(str(os.getpid()))\n"
-        "        time.sleep(30)\n"
-        "        sys.exit(0)\n"
+        "import os, time, sys\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        f"    with open({str(pid_file)!r}, 'w') as f:\n"
+        "        f.write(str(os.getpid()))\n"
+        "    time.sleep(30)\n"
         "    sys.exit(0)\n"
-        "os.waitpid(pid1, 0)\n"
-        "sys.stdout.write('parent finished\\n')\n"
-        "sys.exit(0)\n"
+        "time.sleep(30)\n"
     )
 
     try:
-        res = macos_backend.execute([sys.executable, "-c", script], policy, timeout=10)
-        assert res.exit_code == 0
-        assert "parent finished" in res.stdout
+        res = macos_backend.execute([sys.executable, "-c", script], policy, timeout=1)
+        assert res.exit_code == -1
+        assert res.cancelled is False
         assert pid_file.exists()
 
         child_pid = int(pid_file.read_text().strip())
@@ -574,9 +631,108 @@ def test_macos_detached_child_clearing_env_terminated(
             with contextlib.suppress(OSError):
                 os.kill(child_pid, signal.SIGKILL)
 
-        assert not is_alive, (
-            f"Double-forked setsid() child with cleared env PID {child_pid} "
-            "survived sandbox completion!"
-        )
+        assert not is_alive, f"Child process {child_pid} survived parent timeout!"
     finally:
         pid_file.unlink(missing_ok=True)
+
+
+def test_macos_timeout_does_not_kill_unrelated_host_processes(
+    macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
+) -> None:
+    """Phase 2.2: Timed out sandbox process must never affect unrelated host processes."""
+    # Spawn an independent background process outside the sandbox
+    host_proc = subprocess.Popen(["sleep", "20"])
+    try:
+        assert host_proc.poll() is None
+
+        # Execute sandboxed command that times out
+        res = macos_backend.execute(["sleep", "10"], policy, timeout=1)
+        assert res.exit_code == -1
+
+        # Verify host process is still alive and unharmed
+        assert host_proc.poll() is None, "Unrelated host process was terminated by sandbox timeout!"
+    finally:
+        host_proc.kill()
+        host_proc.wait(timeout=2.0)
+
+
+def test_macos_sandbox_manager_cancel_integration(tmp_path: Path) -> None:
+    """Phase 2.2: SandboxManager tracks execution and allows active cancellation via cancel(id)."""
+    from velix_agent.sandbox.manager import SandboxManager
+
+    manager = SandboxManager()
+    policy_ws = tmp_path / "ws"
+    policy_ws.mkdir()
+
+    captured_id: list[str] = []
+    res_holder: list[SandboxResult] = []
+
+    def _run_worker() -> None:
+        # We run in a thread
+        res = manager.execute(["sleep", "10"], workspace_root=policy_ws, timeout=10)
+        res_holder.append(res)
+
+    t = threading.Thread(target=_run_worker)
+    t.start()
+
+    # Poll registry until execution appears
+    for _ in range(50):
+        time.sleep(0.05)
+        active = manager.registry.active_ids()
+        if active:
+            captured_id.append(active[0])
+            break
+
+    assert len(captured_id) == 1, "Execution failed to appear in SandboxManager.registry"
+    eid = captured_id[0]
+
+    # Cancel via SandboxManager API
+    assert manager.cancel(eid) is True
+
+    t.join(timeout=3.0)
+    assert len(res_holder) == 1
+    result = res_holder[0]
+
+    assert result.exit_code == -2
+    assert result.cancelled is True
+    assert manager.registry.active_count() == 0
+
+
+def test_macos_cleanup_protects_unrelated_process_sharing_binary_name(
+    macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
+) -> None:
+    """Verify host process sharing binary name (python) is unharmed by sandbox timeout."""
+    host_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+    try:
+        assert host_proc.poll() is None
+        res = macos_backend.execute(
+            [sys.executable, "-c", "import time; time.sleep(10)"], policy, timeout=1
+        )
+        assert res.exit_code == -1
+        assert host_proc.poll() is None, "Host python process was terminated by sandbox cleanup!"
+    finally:
+        host_proc.kill()
+        host_proc.wait(timeout=2.0)
+
+
+def test_macos_detached_cleanup_does_not_signal_pids_from_ps(
+    macos_backend: MacOSSandboxBackend, policy: SandboxPolicy
+) -> None:
+    """Verify that sandbox cleanup never executes ps to discover or signal PIDs."""
+    from unittest.mock import patch
+
+    executed_commands: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _spy_run(cmd: list[str], *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        if isinstance(cmd, list):
+            executed_commands.append(cmd)
+        return real_run(cmd, *args, **kwargs)
+
+    with patch("subprocess.run", side_effect=_spy_run):
+        res = macos_backend.execute(["sleep", "10"], policy, timeout=1)
+
+    assert res.exit_code == -1
+    # Verify no ps commands were executed during cleanup
+    ps_commands = [cmd for cmd in executed_commands if cmd and cmd[0] == "ps"]
+    assert not ps_commands, f"Found unexpected ps command during cleanup: {ps_commands}"

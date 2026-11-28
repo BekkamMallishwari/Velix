@@ -3,7 +3,7 @@ import os
 import platform
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from velix_agent.sandbox.policy import SandboxCapabilities
@@ -45,6 +45,14 @@ class SandboxManager:
                 self.backend = None
         else:
             self.backend = backend
+
+        from velix_agent.sandbox.registry import ExecutionRegistry
+
+        self.registry = ExecutionRegistry()
+
+    def cancel(self, execution_id: str) -> bool:
+        """Cancel an in-flight sandboxed execution by its execution ID."""
+        return self.registry.cancel(execution_id)
 
     def get_capabilities(self) -> "SandboxCapabilities":
         from velix_agent.sandbox.policy import SandboxCapabilities
@@ -548,23 +556,43 @@ class SandboxManager:
                 local_store.register(k, v)
             policy.env = local_store.create_environment(policy.secrets)
 
-        # Generate execution ID
+        # Generate execution ID and register handle for active execution tracking
+        import inspect
         import time
         import uuid
 
         execution_id = str(uuid.uuid4())
+        from velix_agent.sandbox.handle import ExecutionHandle, ExecutionState
+
+        handle = ExecutionHandle(execution_id=execution_id, command=command)
+        self.registry.register(handle)
+        handle.transition_to_running()
 
         # We need to capture backend name for observability
         backend_name = self.backend.__class__.__name__
 
         start_time = time.monotonic()
         try:
-            result = self.backend.execute(command, policy, timeout=timeout)
+            sig = inspect.signature(self.backend.execute)
+            kwargs: dict[str, Any] = {"timeout": timeout}
+            if "cancel_event" in sig.parameters:
+                kwargs["cancel_event"] = handle.cancel_event
+            if "execution_id" in sig.parameters:
+                kwargs["execution_id"] = execution_id
+
+            result = self.backend.execute(command, policy, **kwargs)
             duration = time.monotonic() - start_time
 
             result.execution_id = execution_id
             result.backend = backend_name
             result.duration = duration
+
+            if result.cancelled:
+                handle.transition_to_terminal(ExecutionState.CANCELLED, result=result)
+            elif result.exit_code == -1 and "timed out" in result.stderr.lower():
+                handle.transition_to_terminal(ExecutionState.TIMED_OUT, result=result)
+            else:
+                handle.transition_to_terminal(ExecutionState.COMPLETED, result=result)
 
             caps = self.get_capabilities()
             if policy.mode.name != "STRICT" and caps.filesystem_isolation == "UNSUPPORTED":
@@ -585,5 +613,9 @@ class SandboxManager:
                 result.command = [local_store.redact(c) for c in result.command]
 
             return result
+        except Exception as e:
+            handle.transition_to_terminal(ExecutionState.FAILED, error=e)
+            raise
         finally:
+            self.registry.deregister(execution_id, force=True)
             local_store.cleanup()

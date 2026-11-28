@@ -209,13 +209,14 @@ def _mock_win_process(
     stdout_data: bytes = b"output\n",
     stderr_data: bytes = b"",
     returncode: int = 0,
+    poll_value: int | None = 0,
 ) -> MagicMock:
     proc = MagicMock()
     proc._handle = 1234
     proc.stdout = io.BytesIO(stdout_data)
     proc.stderr = io.BytesIO(stderr_data)
     proc.returncode = returncode
-    proc.poll.return_value = returncode
+    proc.poll.return_value = poll_value
     proc.wait.return_value = returncode
     return proc
 
@@ -295,7 +296,7 @@ def test_windows_cleanup_terminate_failure_on_timeout_observable(tmp_path: Path)
     """Verify failed TerminateJobObject after timeout captures error, emits warning, and raises."""
     backend = WindowsSandboxBackend()
     policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
-    mock_proc = _mock_win_process()
+    mock_proc = _mock_win_process(poll_value=None)
     mock_proc.wait.side_effect = subprocess.TimeoutExpired(cmd=["sleep"], timeout=1)
 
     with (
@@ -431,7 +432,7 @@ def test_windows_timeout_preserves_exit_code_and_behavior(tmp_path: Path) -> Non
     """Verify timeout behavior is preserved with exit code -1 and Command timed out stderr."""
     backend = WindowsSandboxBackend()
     policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
-    mock_proc = _mock_win_process()
+    mock_proc = _mock_win_process(poll_value=None)
     mock_proc.wait.side_effect = subprocess.TimeoutExpired(cmd=["sleep"], timeout=1)
 
     with (
@@ -778,3 +779,240 @@ def test_manager_supported_fs_isolation_no_warning_or_event(
     assert "UNISOLATED_FILESYSTEM" not in caplog.text
     assert "Filesystem isolation is UNSUPPORTED" not in caplog.text
     assert not any("UNISOLATED_FILESYSTEM" in ev for ev in result.security_events)
+
+
+# =====================================================================
+# Phase 2.2: Windows Timeout & Cancellation Unit Tests (Mocked)
+# =====================================================================
+
+
+def test_windows_cancellation_sets_cancelled_true(tmp_path: Path) -> None:
+    """Phase 2.2: Active cancellation on Windows sets cancelled=True and exit_code=-2."""
+    import threading
+
+    backend = WindowsSandboxBackend()
+    policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
+    mock_proc = _mock_win_process(poll_value=None)
+
+    cancel_event = threading.Event()
+    cancel_event.set()
+
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch("velix_agent.sandbox.backends.windows.CreateJobObjectW", return_value=1000),
+        patch("velix_agent.sandbox.backends.windows.SetInformationJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.AssignProcessToJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.NtResumeProcess", return_value=0),
+        patch("velix_agent.sandbox.backends.windows.TerminateJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.CloseHandle", return_value=True),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        result = backend.execute(["sleep"], policy, timeout=10, cancel_event=cancel_event)
+
+    assert result.exit_code == -2
+    assert result.cancelled is True
+    assert "cancelled before starting" in result.stderr.lower()
+
+
+def test_windows_timeout_sets_cancelled_false(tmp_path: Path) -> None:
+    """Phase 2.2: Windows timeout sets cancelled=False, exit_code=-1, stderr='Command timed out'."""
+    backend = WindowsSandboxBackend()
+    policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
+    mock_proc = _mock_win_process(poll_value=None)
+    mock_proc.wait.side_effect = subprocess.TimeoutExpired(cmd=["sleep"], timeout=1)
+
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch("velix_agent.sandbox.backends.windows.CreateJobObjectW", return_value=1000),
+        patch("velix_agent.sandbox.backends.windows.SetInformationJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.AssignProcessToJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.NtResumeProcess", return_value=0),
+        patch(
+            "velix_agent.sandbox.backends.windows.TerminateJobObject", return_value=True
+        ) as mock_term,
+        patch("velix_agent.sandbox.backends.windows.CloseHandle", return_value=True),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        result = backend.execute(["sleep"], policy, timeout=1)
+
+    assert result.exit_code == -1
+    assert result.cancelled is False
+    assert "Command timed out" in result.stderr
+    mock_term.assert_any_call(1000, 1)
+
+
+def test_windows_pre_start_cancelled_skips_launch(tmp_path: Path) -> None:
+    """Phase 2.2: Pre-set cancel_event on Windows returns immediately without launching process."""
+    import threading
+
+    backend = WindowsSandboxBackend()
+    policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
+
+    cancel_event = threading.Event()
+    cancel_event.set()
+
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch("velix_agent.sandbox.backends.windows.CreateJobObjectW") as mock_create_job,
+    ):
+        result = backend.execute(["sleep"], policy, timeout=10, cancel_event=cancel_event)
+
+    assert result.exit_code == -2
+    assert result.cancelled is True
+    assert "cancelled before starting" in result.stderr.lower()
+    assert not mock_create_job.called
+
+
+def test_windows_pre_start_zero_timeout_returns_immediately(tmp_path: Path) -> None:
+    """Phase 2.2: Zero or negative timeout on Windows returns immediately without launching."""
+    backend = WindowsSandboxBackend()
+    policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
+
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch("velix_agent.sandbox.backends.windows.CreateJobObjectW") as mock_create_job,
+    ):
+        result = backend.execute(["sleep"], policy, timeout=0)
+
+    assert result.exit_code == -1
+    assert result.cancelled is False
+    assert "Command timed out" in result.stderr
+    assert not mock_create_job.called
+
+
+def test_windows_cancel_mid_execution(tmp_path: Path) -> None:
+    """Phase 2.2: Mid-execution cancel terminates Job Object and sets cancelled=True."""
+    import threading
+
+    backend = WindowsSandboxBackend()
+    policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
+    mock_proc = _mock_win_process(poll_value=None)
+
+    cancel_event = threading.Event()
+
+    def _wait_side_effect(timeout: float | None = None) -> int:
+        cancel_event.set()
+        raise subprocess.TimeoutExpired(cmd=["sleep"], timeout=timeout or 0.05)
+
+    mock_proc.wait.side_effect = _wait_side_effect
+
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch("velix_agent.sandbox.backends.windows.CreateJobObjectW", return_value=2000),
+        patch("velix_agent.sandbox.backends.windows.SetInformationJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.AssignProcessToJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.NtResumeProcess", return_value=0),
+        patch(
+            "velix_agent.sandbox.backends.windows.TerminateJobObject", return_value=True
+        ) as mock_term,
+        patch("velix_agent.sandbox.backends.windows.CloseHandle", return_value=True),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        result = backend.execute(["sleep"], policy, timeout=10, cancel_event=cancel_event)
+
+    assert result.exit_code == -2
+    assert result.cancelled is True
+    mock_term.assert_any_call(2000, 1)
+
+
+def test_windows_no_arbitrary_host_process_termination(tmp_path: Path) -> None:
+    """Phase 2.2: Windows backend terminates strictly via Job Object, never arbitrary PIDs."""
+    backend = WindowsSandboxBackend()
+    policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
+    mock_proc = _mock_win_process(poll_value=None)
+    mock_proc.wait.side_effect = subprocess.TimeoutExpired(cmd=["sleep"], timeout=1)
+
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch("velix_agent.sandbox.backends.windows.CreateJobObjectW", return_value=3000),
+        patch("velix_agent.sandbox.backends.windows.SetInformationJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.AssignProcessToJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.NtResumeProcess", return_value=0),
+        patch(
+            "velix_agent.sandbox.backends.windows.TerminateJobObject", return_value=True
+        ) as mock_term,
+        patch("velix_agent.sandbox.backends.windows.CloseHandle", return_value=True),
+        patch("os.kill") as mock_os_kill,
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        result = backend.execute(["sleep"], policy, timeout=1)
+
+    assert result.exit_code == -1
+    # Only Job Object 3000 was terminated
+    for call_args in mock_term.call_args_list:
+        assert call_args[0][0] == 3000
+    # os.kill was NEVER called
+    assert not mock_os_kill.called
+
+
+def test_windows_completion_at_timeout_boundary(tmp_path: Path) -> None:
+    """Phase 2.2: Process completing at boundary preserves result instead of timing out."""
+    backend = WindowsSandboxBackend()
+    policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
+    # 1. First poll() returns None (still running).
+    # 2. wait() raises TimeoutExpired at timeout boundary.
+    # 3. Subsequent poll() returns 0 (completed at boundary).
+    mock_proc = _mock_win_process(
+        stdout_data=b"finished just in time\n", returncode=0, poll_value=None
+    )
+    mock_proc.poll.side_effect = [None, 0]
+    mock_proc.wait.side_effect = subprocess.TimeoutExpired(cmd=["test"], timeout=1)
+
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch("velix_agent.sandbox.backends.windows.CreateJobObjectW", return_value=1000),
+        patch("velix_agent.sandbox.backends.windows.SetInformationJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.AssignProcessToJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.NtResumeProcess", return_value=0),
+        patch(
+            "velix_agent.sandbox.backends.windows.TerminateJobObject", return_value=True
+        ) as mock_term,
+        patch("velix_agent.sandbox.backends.windows.CloseHandle", return_value=True),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        result = backend.execute(["test.exe"], policy, timeout=1)
+
+    # Must genuinely exercise the TimeoutExpired branch and preserve exit code 0
+    mock_proc.wait.assert_called()
+    assert mock_proc.poll.call_count >= 2
+    assert result.exit_code == 0
+    assert result.cancelled is False
+    assert "finished just in time" in result.stdout
+    assert "Command timed out" not in result.stderr
+    mock_term.assert_any_call(1000, 0)
+
+
+def test_windows_cancellation_after_process_exit(tmp_path: Path) -> None:
+    """Phase 2.2: Cancellation arriving after process exit preserves actual result."""
+    import threading
+
+    backend = WindowsSandboxBackend()
+    policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
+    mock_proc = _mock_win_process(stdout_data=b"already completed\n", returncode=0, poll_value=0)
+
+    cancel_event = threading.Event()
+
+    def _on_resume(handle: int) -> int:
+        # Simulate cancel signal arriving concurrently as process resumes and exits
+        cancel_event.set()
+        return 0
+
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch("velix_agent.sandbox.backends.windows.CreateJobObjectW", return_value=1000),
+        patch("velix_agent.sandbox.backends.windows.SetInformationJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.AssignProcessToJobObject", return_value=True),
+        patch("velix_agent.sandbox.backends.windows.NtResumeProcess", side_effect=_on_resume),
+        patch(
+            "velix_agent.sandbox.backends.windows.TerminateJobObject", return_value=True
+        ) as mock_term,
+        patch("velix_agent.sandbox.backends.windows.CloseHandle", return_value=True),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        result = backend.execute(["test.exe"], policy, timeout=10, cancel_event=cancel_event)
+
+    assert result.exit_code == 0
+    assert result.cancelled is False
+    assert "already completed" in result.stdout
+    assert result.stderr != "Execution cancelled by user."
+    mock_term.assert_any_call(1000, 0)

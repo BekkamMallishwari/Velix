@@ -4,6 +4,7 @@ import os
 import platform
 import subprocess
 import threading
+import time
 import typing
 from ctypes import wintypes
 
@@ -179,7 +180,12 @@ class WindowsSandboxBackend(SandboxBackend):
                 truncated_flag[0] = True
 
     def execute(
-        self, command: list[str], policy: SandboxPolicy, timeout: int = 30
+        self,
+        command: list[str],
+        policy: SandboxPolicy,
+        timeout: int = 30,
+        cancel_event: threading.Event | None = None,
+        execution_id: str | None = None,
     ) -> SandboxResult:
         if platform.system() != "Windows":
             raise SandboxError("WindowsSandboxBackend is only available on Windows.")
@@ -191,6 +197,24 @@ class WindowsSandboxBackend(SandboxBackend):
 
         if not policy.allow_network:
             raise SandboxError("Network isolation is unavailable on Windows Tier 1.")
+
+        if cancel_event is not None and cancel_event.is_set():
+            return SandboxResult(
+                stdout="",
+                stderr="Execution cancelled before starting.",
+                exit_code=-2,
+                command=command,
+                cancelled=True,
+            )
+
+        if timeout <= 0:
+            return SandboxResult(
+                stdout="",
+                stderr="Command timed out",
+                exit_code=-1,
+                command=command,
+                cancelled=False,
+            )
 
         workspace_path = policy.workspace_root.resolve().as_posix()
 
@@ -254,6 +278,20 @@ class WindowsSandboxBackend(SandboxBackend):
                 creationflags=CREATE_SUSPENDED,
             )
 
+            # Check if cancelled before resuming
+            if cancel_event is not None and cancel_event.is_set():
+                process.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=2.0)
+                CloseHandle(job)
+                return SandboxResult(
+                    stdout="",
+                    stderr="Execution cancelled before starting.",
+                    exit_code=-2,
+                    command=command,
+                    cancelled=True,
+                )
+
             process_handle = int(getattr(process, "_handle", 0))
 
             # Assign immediately to the job.
@@ -292,16 +330,56 @@ class WindowsSandboxBackend(SandboxBackend):
             out_thread.start()
             err_thread.start()
 
+            start_time = time.monotonic()
             timeout_expired = False
-            try:
-                process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timeout_expired = True
+            cancelled = False
+
+            while True:
+                # 1. Check process.poll() first: if already exited, preserve actual result
+                if process.poll() is not None:
+                    break
+
+                # 2. Only then check cancellation
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+
+                # 3. Only then check timeout
+                elapsed = time.monotonic() - start_time
+                if elapsed >= timeout:
+                    timeout_expired = True
+                    break
+
+                time_remaining = timeout - elapsed
+                sleep_time = min(0.05, max(0.001, time_remaining))
+                try:
+                    process.wait(timeout=sleep_time)
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    if process.poll() is not None:
+                        break
+                    if exc.timeout is not None and exc.timeout >= timeout:
+                        timeout_expired = True
+                        break
+                    if (time.monotonic() - start_time) >= timeout:
+                        timeout_expired = True
+                        break
 
             # Terminate leftover processes in Job Object.
             # If timeout, exit code 1; if normal exit, exit code 0 to reap
             # background descendants spawned by the root process.
-            if timeout_expired:
+            if cancelled:
+                if not TerminateJobObject(job, 1):
+                    err = (
+                        ctypes.GetLastError()
+                        if hasattr(ctypes, "GetLastError")
+                        else 0
+                    )  # type: ignore[attr-defined]
+                    with contextlib.suppress(Exception):
+                        logger.warning("TerminateJobObject failed on cancel: %s", err)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=2.0)
+            elif timeout_expired:
                 if not TerminateJobObject(job, 1):
                     err = (
                         ctypes.GetLastError()
@@ -349,12 +427,26 @@ class WindowsSandboxBackend(SandboxBackend):
             if stderr_truncated[0]:
                 stderr_str += OUTPUT_TRUNCATION_MARKER
 
+            if cancelled:
+                return SandboxResult(
+                    stdout=stdout_str,
+                    stderr=stderr_str or "Execution cancelled by user.",
+                    exit_code=-2,
+                    command=command,
+                    cancelled=True,
+                    truncation_status={
+                        "stdout": stdout_truncated[0],
+                        "stderr": stderr_truncated[0],
+                    },
+                )
+
             if timeout_expired:
                 return SandboxResult(
                     stdout="",
                     stderr="Command timed out",
                     exit_code=-1,
                     command=command,
+                    cancelled=False,
                     truncation_status={
                         "stdout": stdout_truncated[0],
                         "stderr": stderr_truncated[0],
@@ -366,6 +458,7 @@ class WindowsSandboxBackend(SandboxBackend):
                 stderr=stderr_str,
                 exit_code=process.returncode,
                 command=command,
+                cancelled=False,
                 truncation_status={"stdout": stdout_truncated[0], "stderr": stderr_truncated[0]},
             )
         except Exception as e:

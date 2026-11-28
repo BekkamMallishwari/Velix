@@ -6,6 +6,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import typing
 import uuid
 
@@ -163,7 +164,12 @@ class MacOSSandboxBackend(SandboxBackend):
                 truncated_flag[0] = True
 
     def execute(
-        self, command: list[str], policy: SandboxPolicy, timeout: int = 30
+        self,
+        command: list[str],
+        policy: SandboxPolicy,
+        timeout: int = 30,
+        cancel_event: threading.Event | None = None,
+        execution_id: str | None = None,
     ) -> SandboxResult:
         if platform.system() != "Darwin":
             raise SandboxError("MacOSSandboxBackend is only available on macOS.")
@@ -171,6 +177,24 @@ class MacOSSandboxBackend(SandboxBackend):
         if policy.max_output_size < 0:
             raise SandboxError(
                 f"max_output_size must be non-negative, got {policy.max_output_size}"
+            )
+
+        if cancel_event is not None and cancel_event.is_set():
+            return SandboxResult(
+                stdout="",
+                stderr="Execution cancelled before starting.",
+                exit_code=-2,
+                command=command,
+                cancelled=True,
+            )
+
+        if timeout <= 0:
+            return SandboxResult(
+                stdout="",
+                stderr="Command timed out",
+                exit_code=-1,
+                command=command,
+                cancelled=False,
             )
 
         profile_content = self._generate_profile(policy)
@@ -224,6 +248,21 @@ class MacOSSandboxBackend(SandboxBackend):
                 preexec_fn=set_limits,
             )
 
+            # Check if cancelled immediately after process spawn
+            if cancel_event is not None and cancel_event.is_set():
+                if isinstance(process.pid, int) and process.pid > 1:
+                    with contextlib.suppress(OSError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    process.wait(timeout=2.0)
+                return SandboxResult(
+                    stdout="",
+                    stderr="Execution cancelled before starting.",
+                    exit_code=-2,
+                    command=command,
+                    cancelled=True,
+                )
+
             stdout_chunks: list[bytes] = []
             stderr_chunks: list[bytes] = []
             stdout_truncated = [False]
@@ -246,24 +285,36 @@ class MacOSSandboxBackend(SandboxBackend):
                 """Terminate root process and all discoverable descendants.
 
                 On macOS, Darwin lacks kernel-level PID namespaces or Job Objects.
-                A child that calls setsid() moves to a new process group and escapes
-                os.killpg(). To mitigate this, we recursively discover all descendant
-                PIDs via pgrep while the parent hierarchy is still intact, and send
-                SIGKILL to each discovered descendant individually, in addition to
-                signaling the root process group.
+                Descendant discovery and cleanup rely strictly on:
+                1. Parent-child process hierarchy traversal (pgrep -P) while the parent
+                   hierarchy is still intact.
+                2. Process group membership (pgrep -g) for background processes that
+                   remain in the root process group (established via start_new_session=True).
+                3. Root process group termination via os.killpg(root_pid, SIGKILL).
 
-                When root_pid has already exited (e.g. normal completion after spawning
-                background descendants), pgrep -P root_pid will not find orphaned
-                descendants because launchd (PID 1) adopts them. However, sandbox-created
-                background descendants remain in the root process group unless setsid()
-                was called. We discover members of root_pid's process group via pgrep -g
-                and recursively reap any of their children before killing the entire
-                process group with os.killpg().
+                Platform Limitation & Fail-Safe Semantics:
+                - For double-forked processes that call setsid(), they detach from the
+                  root process group and are adopted by launchd (PID 1).
+                - Darwin does not provide an atomic, race-free mechanism to signal detached
+                  orphans. Asynchronous process listings (such as ps) suffer from Time-Of-Check
+                  to Time-Of-Use (TOCTOU) races: an orphan may exit and launchd immediately
+                  reaps it, allowing the kernel to reassign its PID to an unrelated host process
+                  before a signal can be delivered. Even targeted pre-signal verification cannot
+                  eliminate this kernel race window.
+                - To guarantee that VelixAgent never terminates an unrelated host process,
+                  we never signal PIDs obtained from asynchronous process listings, and we
+                  never use broad process-name, executable-path, or command matching heuristics.
+                - Consequently, detached setsid() descendants may escape reliable cleanup on
+                  macOS. In such cases, VelixAgent fails safely: it reaps all discoverable
+                  hierarchy and process-group members and leaves detached orphans rather than
+                  risking host system corruption.
                 """
                 if not isinstance(root_pid, int) or root_pid <= 1:
                     return
 
                 descendants: set[int] = set()
+                current_pid = os.getpid()
+                parent_pid = os.getppid()
 
                 def _collect_descendants(p: int) -> None:
                     if p <= 1:
@@ -280,7 +331,8 @@ class MacOSSandboxBackend(SandboxBackend):
                                 child_pid = int(pid_str)
                                 if (
                                     child_pid > 1
-                                    and child_pid != os.getpid()
+                                    and child_pid != current_pid
+                                    and child_pid != parent_pid
                                     and child_pid not in descendants
                                 ):
                                     descendants.add(child_pid)
@@ -306,7 +358,8 @@ class MacOSSandboxBackend(SandboxBackend):
                             pg_pid = int(pid_str)
                             if (
                                 pg_pid > 1
-                                and pg_pid != os.getpid()
+                                and pg_pid != current_pid
+                                and pg_pid != parent_pid
                                 and pg_pid not in descendants
                             ):
                                 descendants.add(pg_pid)
@@ -321,34 +374,47 @@ class MacOSSandboxBackend(SandboxBackend):
                             os.kill(d, signal.SIGKILL)  # type: ignore[attr-defined]
 
                 # 4. Terminate the root process group as a whole
-                with contextlib.suppress(OSError):
-                    os.killpg(root_pid, signal.SIGKILL)  # type: ignore[attr-defined]
-
-                # 5. Token-based sweep for detached setsid() descendants adopted by launchd (PID 1)
-                try:
-                    res_ps = subprocess.run(
-                        ["ps", "-u", str(os.getuid()), "-Eww", "-o", "pid,command"],
-                        capture_output=True,
-                        text=True,
-                        timeout=1.5,
-                    )
-                    for line in res_ps.stdout.splitlines():
-                        if exec_token in line:
-                            parts = line.strip().split(None, 1)
-                            if parts and parts[0].isdigit():
-                                orphan_pid = int(parts[0])
-                                if orphan_pid > 1 and orphan_pid != os.getpid():
-                                    with contextlib.suppress(OSError):
-                                        os.kill(orphan_pid, signal.SIGKILL)
-                except Exception:
-                    pass
+                # Only signal process group if process is still running or descendants exist
+                if process.poll() is None or descendants:
+                    with contextlib.suppress(OSError):
+                        os.killpg(root_pid, signal.SIGKILL)  # type: ignore[attr-defined]
 
             timeout_expired = False
+            cancelled = False
+            start_time = time.monotonic()
+            poll_interval = 0.05
+
             try:
-                try:
-                    process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    timeout_expired = True
+                while True:
+                    ret = process.poll()
+                    if ret is not None:
+                        break
+
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+
+                    elapsed = time.monotonic() - start_time
+                    if elapsed >= timeout:
+                        timeout_expired = True
+                        break
+
+                    time_remaining = timeout - elapsed
+                    sleep_time = min(poll_interval, max(0.001, time_remaining))
+                    try:
+                        process.wait(timeout=sleep_time)
+                        break
+                    except subprocess.TimeoutExpired as exc:
+                        if process.poll() is not None:
+                            break
+                        if exc.timeout is not None and exc.timeout >= timeout:
+                            timeout_expired = True
+                            break
+                        if (time.monotonic() - start_time) >= timeout:
+                            timeout_expired = True
+                            break
+
+                if cancelled or timeout_expired:
                     _terminate_process_tree(process.pid)
                     try:
                         process.wait(timeout=2.0)
@@ -358,7 +424,8 @@ class MacOSSandboxBackend(SandboxBackend):
                         with contextlib.suppress(Exception):
                             process.wait(timeout=1.0)
             finally:
-                _terminate_process_tree(process.pid)
+                if process is not None and isinstance(process.pid, int) and process.pid > 1:
+                    _terminate_process_tree(process.pid)
 
             # Bound thread joins to avoid indefinite hangs if surviving or
             # detached descendants retain inherited pipe write handles.
@@ -383,12 +450,26 @@ class MacOSSandboxBackend(SandboxBackend):
             if stderr_truncated[0]:
                 stderr_str += OUTPUT_TRUNCATION_MARKER
 
+            if cancelled:
+                return SandboxResult(
+                    stdout=stdout_str,
+                    stderr=stderr_str or "Execution cancelled by user.",
+                    exit_code=-2,
+                    command=command,
+                    cancelled=True,
+                    truncation_status={
+                        "stdout": stdout_truncated[0],
+                        "stderr": stderr_truncated[0],
+                    },
+                )
+
             if timeout_expired:
                 return SandboxResult(
                     stdout="",
                     stderr="Command timed out",
                     exit_code=-1,
                     command=command,
+                    cancelled=False,
                     truncation_status={
                         "stdout": stdout_truncated[0],
                         "stderr": stderr_truncated[0],
@@ -400,6 +481,7 @@ class MacOSSandboxBackend(SandboxBackend):
                 stderr=stderr_str,
                 exit_code=process.returncode,
                 command=command,
+                cancelled=False,
                 truncation_status={"stdout": stdout_truncated[0], "stderr": stderr_truncated[0]},
             )
         except Exception as e:
