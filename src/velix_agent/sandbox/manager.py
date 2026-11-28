@@ -95,9 +95,10 @@ class SandboxManager:
                 required_caps.append("memory_limit")
             if policy.process_limit is not None:
                 required_caps.append("process_limit")
-        elif policy.mode.name == "BALANCED" or policy.mode.name == "DEVELOPMENT":
-            if not policy.allow_network:
-                required_caps.append("network_isolation")
+        elif (
+            policy.mode.name == "BALANCED" or policy.mode.name == "DEVELOPMENT"
+        ) and not policy.allow_network:
+            required_caps.append("network_isolation")
 
         for cap_name in required_caps:
             status = getattr(caps, cap_name)

@@ -12,6 +12,9 @@ from pathlib import Path
 
 import pytest
 
+if sys.platform != "darwin":
+    pytest.skip("macOS-specific sandbox tests require Darwin", allow_module_level=True)
+
 from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
 from velix_agent.sandbox.policy import SandboxPolicy
 from velix_agent.sandbox.result import SandboxResult

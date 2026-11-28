@@ -1,6 +1,12 @@
+import sys
+
 import pytest
 
 from velix_agent.core.config import VelixConfig
+
+collect_ignore: list[str] = []
+if sys.platform != "darwin":
+    collect_ignore.append("unit/test_sandbox_macos.py")
 
 
 @pytest.fixture(autouse=True)
