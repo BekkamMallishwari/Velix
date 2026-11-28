@@ -13,6 +13,7 @@ class SandboxResult:
     execution_id: str = ""
     backend: str = ""
     duration: float = 0.0
+    cancelled: bool = False
     resource_usage: dict[str, Any] = field(default_factory=dict)
     security_events: list[str] = field(default_factory=list)
     truncation_status: dict[str, bool] = field(default_factory=dict)
