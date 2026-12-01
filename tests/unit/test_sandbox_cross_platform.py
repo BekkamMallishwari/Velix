@@ -1409,6 +1409,7 @@ def test_sandbox_command_validation_rejects_invalid_types_and_empty(
 
     # 5. Valid command passes command validation
     if manager.backend:
+        allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
         monkeypatch.setattr(
             manager.backend,
             "execute",
@@ -1416,7 +1417,12 @@ def test_sandbox_command_validation_rejects_invalid_types_and_empty(
                 stdout="ok\n", stderr="", exit_code=0, command=cmd
             ),
         )
-        res = manager.execute(["echo", "hello"], valid_ws)
+        res = manager.execute(
+            ["echo", "hello"],
+            valid_ws,
+            mode="DEVELOPMENT",
+            allow_network=allow_net,
+        )
         assert res.exit_code == 0
         assert res.stdout == "ok\n"
 

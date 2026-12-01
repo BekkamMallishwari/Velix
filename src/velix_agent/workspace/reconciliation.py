@@ -74,7 +74,7 @@ def snapshot_workspace(root: Path | str) -> dict[str, tuple[int, int, str]]:
         for fname in filenames:
             if is_excluded_file(fname):
                 continue
-            rel_path_str = str(rel_dir / fname) if str(rel_dir) != "." else fname
+            rel_path_str = (rel_dir / fname).as_posix() if str(rel_dir) != "." else fname
             full_path = Path(dirpath) / fname
             try:
                 st = full_path.lstat()
@@ -101,7 +101,7 @@ def _collect_workspace_files(root: Path) -> dict[str, Path]:
         for fname in filenames:
             if is_excluded_file(fname):
                 continue
-            rel_p = str(rel_dir / fname) if str(rel_dir) != "." else fname
+            rel_p = (rel_dir / fname).as_posix() if str(rel_dir) != "." else fname
             collected[rel_p] = Path(dirpath) / fname
 
     return collected
