@@ -78,12 +78,22 @@ class AutonomousCodingLoop:
             max_time_seconds=900
         )
 
+        workspace_context = getattr(self.planner, "workspace_context", None)
+        if workspace_context is None:
+            from velix_agent.workspace.models import WorkspaceContext
+            workspace_context = WorkspaceContext(
+                original_root=self.agent.cwd,
+                active_root=self.agent.cwd,
+                lifecycle="host",
+            )
+
         controller = OrchestratorController(
             plan=plan,
             executor=executor,
             runtime_manager=self.planner.runtime_manager,
             sandbox_manager=self.planner.sandbox_manager,
             limits=limits,
+            workspace_context=workspace_context,
         )
 
         # 4. Run loop (with optional shadow workspace isolation)
@@ -108,37 +118,12 @@ class AutonomousCodingLoop:
                 attempt = ctx.step_attempts.get(current, 1)
                 _notify("retry", f"Retrying step (attempt {attempt})…")
 
-        if getattr(self.agent.config, "use_shadow_workspace", False):
-            from velix_agent.tools.registry import create_default_tool_registry
-            from velix_agent.workspace.session import ShadowWorkspaceSession
-
-            _notify("shadow", "Preparing shadow workspace…")
-            with ShadowWorkspaceSession(
-                host_workspace=self.agent.cwd,
-                max_files=self.agent.config.shadow_max_files,
-                max_bytes=self.agent.config.shadow_max_bytes,
-            ) as shadow_root:
-                logger.info("Shadow workspace active at: %s", shadow_root)
-                _notify("shadow", "Shadow workspace ready")
-                # Rebind agent tools to the shadow root
-                saved_registry = self.agent.tool_registry
-                saved_cwd = self.agent.cwd
-                try:
-                    mem_store = (
-                        self.agent.memory_manager.store if self.agent.memory_manager else None
-                    )
-                    self.agent.tool_registry = create_default_tool_registry(
-                        workspace_root=shadow_root,
-                        sandbox_manager=self.planner.sandbox_manager,
-                        memory_store=mem_store,
-                    )
-                    self.agent.cwd = shadow_root
-                    self._run_controller(controller, _step_observer)
-                finally:
-                    self.agent.tool_registry = saved_registry
-                    self.agent.cwd = saved_cwd
-        else:
-            self._run_controller(controller, _step_observer)
+        try:
+            workspace_context.require_active()
+        except (AttributeError, ValueError) as exc:
+            logger.error("Execution stopped: active workspace unavailable: %s", exc)
+            return OrchestratorState.FAILED
+        self._run_controller(controller, _step_observer)
 
         final_state = controller.context.orchestrator_state
         logger.info("Orchestrator finished with state: %s", final_state)

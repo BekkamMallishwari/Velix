@@ -2,6 +2,7 @@ import contextlib
 import os
 import platform
 import resource
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -24,10 +25,49 @@ logger = get_logger("sandbox.macos")
 
 class MacOSSandboxBackend(SandboxBackend):
     @classmethod
+    def _operationally_verified(cls) -> bool:
+        """Return whether Seatbelt can execute a bounded, harmless probe.
+
+        Presence of sandbox-exec is not sufficient: on some macOS installations
+        the command exists but Seatbelt rejects profiles at execution time.
+        The probe only runs /usr/bin/true and writes no project data.
+        """
+        if platform.system() != "Darwin" or shutil.which("sandbox-exec") is None:
+            return False
+        try:
+            completed = subprocess.run(
+                ["sandbox-exec", "-p", "(version 1) (allow default)", "/usr/bin/true"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return completed.returncode == 0
+
+    @classmethod
+    def platform_diagnostics(cls) -> dict[str, bool]:
+        """Expose discovery facts without treating them as usable capabilities."""
+        executable = platform.system() == "Darwin" and shutil.which("sandbox-exec") is not None
+        operational = executable and cls._operationally_verified()
+        return {
+            "sandbox_exec_executable": executable,
+            "seatbelt_backend": operational,
+            "operational_sandbox": operational,
+        }
+
+    @classmethod
     def get_capabilities(cls) -> SandboxCapabilities:
+        # The probe establishes only that Seatbelt can launch a process.  It
+        # intentionally does not claim that the generated policy enforces
+        # filesystem or network isolation, so those capabilities remain
+        # unavailable until policy enforcement is independently verified.
+        cls._operationally_verified()
         return SandboxCapabilities(
-            filesystem_isolation="SUPPORTED",
-            network_isolation="SUPPORTED",
+            filesystem_isolation="NOT_AVAILABLE",
+            network_isolation="NOT_AVAILABLE",
             cpu_limit="SUPPORTED",
             memory_limit="UNSUPPORTED",
             process_limit="UNSUPPORTED",

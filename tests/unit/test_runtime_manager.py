@@ -4,8 +4,10 @@ from pathlib import Path
 
 import pytest
 
+from velix_agent.runtime.detector import RuntimeDetector
 from velix_agent.runtime.manager import RuntimeManager
 from velix_agent.runtime.models import RuntimeStatus
+from velix_agent.sandbox.result import SandboxResult
 
 
 def test_runtime_manager_detect_python(tmp_path: Path) -> None:
@@ -16,8 +18,11 @@ def test_runtime_manager_detect_python(tmp_path: Path) -> None:
     # Python should be available since we are running pytest in it
     assert info.status == RuntimeStatus.SUPPORTED
     assert info.executable is not None
-    assert info.version is not None
-    assert "Python" in info.version or info.version.startswith("3.")
+    # Discovery and version probing are separate operations.  In restricted
+    # environments the executable may be visible while the sandbox refuses
+    # the probe, in which case version is intentionally unavailable.
+    if info.version is not None:
+        assert "Python" in info.version or info.version.startswith("3.")
     assert info.package_manager in ("pip", "pip3", None)  # pip might not be in PATH
 
 
@@ -89,3 +94,27 @@ def test_controlled_environment_no_leaks(tmp_path: Path, monkeypatch: pytest.Mon
     assert info.status == RuntimeStatus.SUPPORTED
     # We can't directly check the env inside the test without a custom script,
     # but the architectural separation SandboxManager -> execute ensures it.
+
+
+def test_runtime_version_probe_with_controlled_executable(tmp_path: Path) -> None:
+    executable = tmp_path / "controlled-runtime"
+    executable.write_text("#!/bin/sh\nprintf 'Controlled Runtime 1.2.3\\n'\n")
+    executable.chmod(0o755)
+
+    class FakeSandbox:
+        def get_capabilities(self):
+            return type("Caps", (), {"network_isolation": "UNSUPPORTED"})()
+
+        def execute(self, **kwargs):
+            assert kwargs["command"] == [str(executable), "--version"]
+            return SandboxResult(
+                stdout="Controlled Runtime 1.2.3\n",
+                stderr="",
+                exit_code=0,
+                command=kwargs["command"],
+            )
+
+    detector = RuntimeDetector(FakeSandbox())
+    assert detector._run_version_cmd(str(executable), ["--version"], tmp_path) == (
+        "Controlled Runtime 1.2.3"
+    )

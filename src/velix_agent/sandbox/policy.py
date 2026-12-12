@@ -1,11 +1,11 @@
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Literal
 
-SupportStatus = Literal[
-    "SUPPORTED", "PARTIALLY_SUPPORTED", "UNSUPPORTED", "NOT_AVAILABLE", "NOT_APPLICABLE"
-]
+from velix_agent.capabilities import CapabilityStatus
+
+# Kept as a public alias for callers importing the old type name.
+SupportStatus = CapabilityStatus
 
 
 @dataclass
@@ -22,6 +22,19 @@ class SandboxCapabilities:
     runtime_isolation: SupportStatus
     observability: SupportStatus
     security_hardening: SupportStatus
+
+    def status(self, name: str) -> CapabilityStatus:
+        """Return a normalized status for a planner/orchestrator capability name."""
+        try:
+            return CapabilityStatus(getattr(self, name))
+        except AttributeError as exc:
+            raise KeyError(f"Unknown sandbox capability: {name}") from exc
+
+    def as_dict(self) -> dict[str, CapabilityStatus]:
+        return {name: self.status(name) for name in self.__dataclass_fields__}
+
+    def supported(self, name: str) -> bool:
+        return self.status(name).usable
 
 
 class SandboxPolicyMode(Enum):

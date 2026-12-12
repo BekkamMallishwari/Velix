@@ -11,6 +11,7 @@ from velix_agent.orchestrator.models import (
 from velix_agent.planning.models import StepStatus, TaskPlan, TaskStep
 from velix_agent.runtime.manager import RuntimeManager
 from velix_agent.sandbox.manager import SandboxManager
+from velix_agent.workspace.models import WorkspaceContext
 
 
 class StepExecutor(Protocol):
@@ -26,6 +27,7 @@ class OrchestratorController:
         sandbox_manager: SandboxManager | None = None,
         max_step_retries: int = 2,
         limits: Any | None = None,
+        workspace_context: WorkspaceContext | None = None,
     ) -> None:
         self.plan = plan
         self.executor = executor
@@ -40,6 +42,7 @@ class OrchestratorController:
             from velix_agent.orchestrator.models import ExecutionLimits
             limits = ExecutionLimits()
         self.limits = limits
+        self.workspace_context = workspace_context
 
         from velix_agent.core.protections import ExecutionBudget
         self.budget = ExecutionBudget(
@@ -93,17 +96,20 @@ class OrchestratorController:
         available = set()
 
         if self.runtime_manager:
-            runtimes = self.runtime_manager.detect_all(workspace_root=".")
+            if self.workspace_context is None:
+                return False
+            runtimes = self.runtime_manager.detect_all(
+                workspace_root=self.workspace_context.require_active()
+            )
             for name, info in runtimes.items():
-                if info.status.name == "SUPPORTED":
+                if info.status.value == "SUPPORTED":
                     available.add(name.lower())
 
         if self.sandbox_manager:
             caps = self.sandbox_manager.get_capabilities()
-            if caps.filesystem_isolation == "SUPPORTED":
-                available.add("filesystem_isolation")
-            if caps.network_isolation == "SUPPORTED":
-                available.add("network_isolation")
+            for name, status in caps.as_dict().items():
+                if status.usable:
+                    available.add(name.lower())
 
         return all(cap.lower() in available for cap in step.required_capabilities)
 

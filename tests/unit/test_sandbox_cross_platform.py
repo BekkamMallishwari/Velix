@@ -116,7 +116,10 @@ def test_sandbox_capabilities() -> None:
 )
 def test_sandbox_cross_platform_basic_execution(tmp_path: Path) -> None:
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    # Basic execution is distinct from network policy enforcement.  If network
+    # isolation is unavailable, explicitly allow network rather than treating
+    # NOT_AVAILABLE as equivalent to SUPPORTED.
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     result = manager.execute(
         ["echo", "hello sandbox"], tmp_path, allow_network=allow_net, mode="BALANCED"
     )

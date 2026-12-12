@@ -8,6 +8,7 @@ from velix_agent.core.message import Message, TextPart
 from velix_agent.memory.store import MemoryManager
 from velix_agent.planning.models import TaskPlan, TaskStep
 from velix_agent.providers.base import Provider
+from velix_agent.workspace.models import WorkspaceContext
 
 
 class PlanningError(Exception):
@@ -37,11 +38,13 @@ class TaskPlanner:
         memory_manager: MemoryManager | None = None,
         runtime_manager: Any | None = None,
         sandbox_manager: Any | None = None,
+        workspace_context: WorkspaceContext | None = None,
     ) -> None:
         self.provider = provider
         self.memory_manager = memory_manager
         self.runtime_manager = runtime_manager
         self.sandbox_manager = sandbox_manager
+        self.workspace_context = workspace_context
 
     def _build_context_prompt(self, user_request: str) -> str:
         prompt = "Create an execution plan for the following request.\n\n"
@@ -62,20 +65,24 @@ class TaskPlanner:
         prompt += "<sandbox_capabilities>\n"
         if self.sandbox_manager:
             caps = self.sandbox_manager.get_capabilities()
-            prompt += f"Filesystem Isolation: {caps.filesystem_isolation}\n"
-            prompt += f"Network Isolation: {caps.network_isolation}\n"
+            for name, status in caps.as_dict().items():
+                prompt += f"{name}: {status.value}\n"
         else:
             prompt += "Unknown\n"
         prompt += "</sandbox_capabilities>\n\n"
 
         prompt += "<runtime_capabilities>\n"
         if self.runtime_manager:
-            runtimes = self.runtime_manager.detect_all(workspace_root=".")
+            if self.workspace_context is None:
+                raise PlanningError("Active workspace context is required for runtime detection")
+            runtimes = self.runtime_manager.detect_all(
+                workspace_root=self.workspace_context.require_active()
+            )
             for name, info in runtimes.items():
-                if info.status.name == "SUPPORTED":
+                if info.status.value == "SUPPORTED":
                     prompt += f"{name}: available (v{info.version})\n"
                 else:
-                    prompt += f"{name}: unavailable\n"
+                    prompt += f"{name}: {info.status.value}\n"
         else:
             prompt += "Unknown\n"
         prompt += "</runtime_capabilities>\n\n"

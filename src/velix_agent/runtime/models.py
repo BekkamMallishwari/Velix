@@ -1,11 +1,9 @@
 from dataclasses import dataclass
-from enum import Enum
 
+from velix_agent.capabilities import CapabilityStatus
 
-class RuntimeStatus(Enum):
-    SUPPORTED = "SUPPORTED"
-    UNAVAILABLE = "UNAVAILABLE"
-    UNSUPPORTED = "UNSUPPORTED"
+# Backward-compatible name; ``UNAVAILABLE`` remains an enum alias.
+RuntimeStatus = CapabilityStatus
 
 
 @dataclass
@@ -22,4 +20,4 @@ class RuntimeInfo:
 
 @dataclass
 class RuntimeCapability:
-    detection: str = "SUPPORTED"
+    detection: CapabilityStatus = CapabilityStatus.SUPPORTED

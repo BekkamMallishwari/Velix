@@ -41,6 +41,15 @@ class DynamicTestRunner:
         """
         start_time = time.perf_counter()
 
+        if not self.workspace_root.is_dir():
+            duration = time.perf_counter() - start_time
+            return TestRunResult(
+                framework=TestFramework.UNKNOWN, command=[], exit_code=-1,
+                stdout="", stderr="Workspace is missing or inactive.",
+                duration=duration, passed=False,
+                summary="Test execution rejected: workspace is unavailable.",
+            )
+
         if command:
             cmd_list = shlex.split(command) if isinstance(command, str) else list(command)
             framework = TestFramework.CUSTOM

@@ -8,6 +8,7 @@ a boolean indicating whether the REPL should continue (True) or exit
 from __future__ import annotations
 
 import contextlib
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -46,7 +47,6 @@ def handle_help(runtime: Runtime) -> bool:
 
 def handle_run(runtime: Runtime, command_str: str) -> bool:
     """Execute a shell command inside the sandbox."""
-    import os
     import shlex
 
     from velix_agent.sandbox.manager import SandboxManager
@@ -59,7 +59,8 @@ def handle_run(runtime: Runtime, command_str: str) -> bool:
 
     try:
         manager = SandboxManager()
-        result = manager.execute(parts, workspace_root=os.getcwd())
+        active_root = runtime.workspace_context.require_active()
+        result = manager.execute(parts, workspace_root=active_root)
 
         runtime.console.print(
             f"[bold cyan]Command exited with code: {result.exit_code}[/bold cyan]"
@@ -71,7 +72,7 @@ def handle_run(runtime: Runtime, command_str: str) -> bool:
             runtime.console.print("[dim red]STDERR:[/dim red]")
             runtime.console.print(result.stderr)
 
-    except SandboxError as e:
+    except (SandboxError, ValueError) as e:
         runtime.console.print(f"[bold red]Sandbox Error:[/bold red] {e}")
 
     return True
@@ -193,12 +194,11 @@ def handle_workspace(runtime: Runtime) -> bool:
     and total size.  Read-only inspection — does not bypass
     sandbox permissions.
     """
-    import os
-
-    ws_root = getattr(runtime, "workspace_root", None)
-    if ws_root is None:
-        ws_root = os.getcwd()
-    ws_path = Path(ws_root).resolve()
+    try:
+        ws_path = runtime.workspace_context.require_active()
+    except ValueError as exc:
+        print_warning(runtime.console, f"Workspace unavailable: {exc}")
+        return True
 
     if not ws_path.is_dir():
         print_warning(
@@ -420,12 +420,13 @@ def handle_test(runtime: Runtime, test_args: str = "") -> bool:
     if shadow_mgr and shadow_mgr.is_active() and shadow_mgr.shadow_root:
         target_ws = shadow_mgr.shadow_root
         ws_label = "shadow workspace"
-    elif runtime.workspace_root:
-        target_ws = Path(runtime.workspace_root)
-        ws_label = "workspace"
     else:
-        target_ws = Path.cwd()
-        ws_label = "current directory"
+        try:
+            target_ws = runtime.workspace_context.require_active()
+        except ValueError as exc:
+            print_error(runtime.console, f"Workspace unavailable: {exc}")
+            return True
+        ws_label = "active workspace"
 
     print_info(runtime.console, f"Running tests in {ws_label} ({target_ws})...")
     sandbox = getattr(runtime.planner, "sandbox_manager", None) or SandboxManager()
@@ -472,7 +473,18 @@ def handle_auto(runtime: Runtime, task_str: str) -> bool:
         return True
 
     sandbox = getattr(runtime.planner, "sandbox_manager", None) or SandboxManager()
-    ws_root = shadow_mgr.shadow_root or Path(runtime.workspace_root or Path.cwd())
+    try:
+        runtime.workspace_context.require_active()
+    except ValueError as exc:
+        print_error(runtime.console, f"Workspace unavailable: {exc}")
+        return True
+    if not shadow_mgr.is_active() or shadow_mgr.shadow_root is None:
+        print_error(
+            runtime.console,
+            "No active shadow workspace; autonomous execution stopped safely.",
+        )
+        return True
+    ws_root = shadow_mgr.shadow_root
     runner = DynamicTestRunner(sandbox_manager=sandbox, workspace_root=ws_root)
 
     pipeline = SelfCorrectionPipeline(
