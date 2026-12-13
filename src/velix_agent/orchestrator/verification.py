@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from threading import Event
 from typing import Protocol
 
 from velix_agent.planning.models import TaskStep
@@ -32,9 +33,14 @@ class EvidenceVerifier:
         self,
         workspace_context: WorkspaceContext | None = None,
         test_runner: DynamicTestRunner | None = None,
+        cancellation: Event | None = None,
     ) -> None:
         self.workspace_context = workspace_context
         self.test_runner = test_runner
+        self.cancellation = cancellation
+
+    def _cancelled(self) -> bool:
+        return self.cancellation is not None and self.cancellation.is_set()
 
     def verify(self, step: TaskStep) -> VerificationResult:
         if not step.success_criteria:
@@ -52,6 +58,10 @@ class EvidenceVerifier:
 
         unknown: list[str] = []
         for criterion in step.success_criteria:
+            if self._cancelled():
+                return VerificationResult(
+                    VerificationStatus.INCONCLUSIVE, "Verification cancelled."
+                )
             text = criterion.strip()
             lower = text.lower()
             if lower.startswith(("file exists:", "required file:", "file: ")):
@@ -84,6 +94,10 @@ class EvidenceVerifier:
                         "Test runner is not bound to the active workspace.",
                     )
                 result = self.test_runner.run_tests()
+                if self._cancelled():
+                    return VerificationResult(
+                        VerificationStatus.INCONCLUSIVE, "Verification cancelled."
+                    )
                 if not result.passed:
                     return VerificationResult(
                         VerificationStatus.FAILED, "Test verification failed."
@@ -95,4 +109,6 @@ class EvidenceVerifier:
             return VerificationResult(
                 VerificationStatus.INCONCLUSIVE, "Unsupported success criteria."
             )
+        if self._cancelled():
+            return VerificationResult(VerificationStatus.INCONCLUSIVE, "Verification cancelled.")
         return VerificationResult(VerificationStatus.VERIFIED, "All success criteria verified.")

@@ -1,5 +1,6 @@
 """Tests for Orchestrator controller."""
 
+from threading import Event, Thread
 from typing import Any
 
 import pytest
@@ -37,6 +38,14 @@ class RaisingExecutor:
         raise RuntimeError("provider secret must not be exposed")
 
 
+class InterruptingExecutor:
+    def __init__(self, exception: BaseException) -> None:
+        self.exception = exception
+
+    def execute_step(self, step: TaskStep, budget: Any = None) -> StepExecutionResult:
+        raise self.exception
+
+
 class TrustedVerifier:
     def verify(self, step: TaskStep):
         return VerificationResult(VerificationStatus.VERIFIED, "trusted test evidence")
@@ -50,6 +59,33 @@ class ExplodingVerifier:
 class InterruptingVerifier:
     def verify(self, step: TaskStep):
         raise KeyboardInterrupt()
+
+
+class SystemExitVerifier:
+    def verify(self, step: TaskStep):
+        raise SystemExit()
+
+
+class BlockingExecutor:
+    def __init__(self) -> None:
+        self.started = Event()
+        self.release = Event()
+
+    def execute_step(self, step: TaskStep, budget: Any = None) -> StepExecutionResult:
+        self.started.set()
+        self.release.wait()
+        return StepExecutionResult(step.step_id, create_mock_analysis(ResultClassification.SUCCESS))
+
+
+class BlockingVerifier:
+    def __init__(self) -> None:
+        self.started = Event()
+        self.release = Event()
+
+    def verify(self, step: TaskStep) -> VerificationResult:
+        self.started.set()
+        self.release.wait()
+        return VerificationResult(VerificationStatus.VERIFIED, "late evidence")
 
 
 def create_mock_analysis(classification: ResultClassification) -> AnalysisResult:
@@ -148,6 +184,43 @@ def test_verification_keyboard_interrupt_propagates() -> None:
 
     with pytest.raises(KeyboardInterrupt):
         ctrl.step()
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert ctrl.context.current_step_id is None
+    assert step.status == StepStatus.CANCELLED
+
+
+@pytest.mark.parametrize("exception", [KeyboardInterrupt(), SystemExit()])
+def test_executor_base_exception_cancels_and_propagates(exception: BaseException) -> None:
+    step = TaskStep("1", "title", "desc")
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]), InterruptingExecutor(exception)
+    )
+
+    with pytest.raises(type(exception)):
+        ctrl.step()
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert ctrl.context.current_step_id is None
+    assert step.status == StepStatus.CANCELLED
+    assert ctrl.context.completed_steps == []
+    assert ctrl._step_admission.acquire(blocking=False)
+    ctrl._step_admission.release()
+
+
+def test_verification_system_exit_cancels_and_propagates() -> None:
+    step = TaskStep("1", "title", "desc", success_criteria=["file exists: result.txt"])
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]),
+        MockExecutor({"1": [create_mock_analysis(ResultClassification.SUCCESS)]}),
+        verifier=SystemExitVerifier(),
+    )
+
+    with pytest.raises(SystemExit):
+        ctrl.step()
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert ctrl.context.current_step_id is None
+    assert step.status == StepStatus.CANCELLED
 
 
 def test_terminal_bookkeeping_is_idempotent() -> None:
@@ -304,6 +377,175 @@ def test_cancellation() -> None:
     ctrl.cancel()
     ctrl.run() # Should do nothing
     assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+
+
+def test_cancellation_while_executor_blocked_discards_late_result() -> None:
+    step = TaskStep("1", "title", "desc")
+    executor = BlockingExecutor()
+    ctrl = OrchestratorController(TaskPlan("Goal", [step]), executor, verifier=TrustedVerifier())
+    worker = Thread(target=ctrl.step)
+    worker.start()
+    assert executor.started.wait(1)
+    ctrl.cancel()
+    executor.release.set()
+    worker.join(1)
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert ctrl.context.current_step_id is None
+    assert step.status == StepStatus.CANCELLED
+    assert ctrl.context.completed_steps == []
+    assert ctrl.context.execution_history == []
+
+
+def test_concurrent_step_calls_execute_only_once() -> None:
+    step = TaskStep("1", "title", "desc")
+    executor = BlockingExecutor()
+    ctrl = OrchestratorController(TaskPlan("Goal", [step]), executor, verifier=TrustedVerifier())
+    first = Thread(target=ctrl.step)
+    second = Thread(target=ctrl.step)
+    first.start()
+    assert executor.started.wait(1)
+    second.start()
+    second.join(1)
+    executor.release.set()
+    first.join(1)
+
+    assert executor.started.is_set()
+    assert ctrl.context.orchestrator_state == OrchestratorState.READY
+    assert ctrl.context.completed_steps == ["1"]
+    assert step.status == StepStatus.COMPLETED
+
+
+def test_completion_wins_then_cancellation_preserves_completed_history() -> None:
+    step = TaskStep("1", "title", "desc")
+    executor = BlockingExecutor()
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]), executor, verifier=TrustedVerifier()
+    )
+    worker = Thread(target=ctrl.step)
+    worker.start()
+    assert executor.started.wait(1)
+    executor.release.set()
+    worker.join(1)
+
+    ctrl.cancel()
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert step.status == StepStatus.COMPLETED
+    assert ctrl.context.completed_steps == ["1"]
+    assert ctrl.context.current_step_id is None
+
+
+def test_completion_observer_never_sees_stale_current_step() -> None:
+    step = TaskStep("1", "title", "desc")
+    executor = BlockingExecutor()
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]), executor, verifier=TrustedVerifier()
+    )
+    worker = Thread(target=ctrl.step)
+    worker.start()
+    assert executor.started.wait(1)
+    executor.release.set()
+    worker.join(1)
+
+    with ctrl._lock:
+        assert step.status == StepStatus.COMPLETED
+        assert ctrl.context.completed_steps == ["1"]
+        assert ctrl.context.current_step_id is None
+
+
+def test_cancellation_during_retry_scheduling_cannot_restore_ready() -> None:
+    step = TaskStep("1", "title", "desc")
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]),
+        MockExecutor({"1": [create_mock_analysis(ResultClassification.RETRYABLE_FAILURE)]}),
+        max_step_retries=1,
+    )
+    original_transition = ctrl._transition_to
+
+    def transition_and_cancel(state: OrchestratorState) -> None:
+        original_transition(state)
+        if state == OrchestratorState.RETRYING:
+            ctrl.cancel()
+
+    ctrl._transition_to = transition_and_cancel  # type: ignore[method-assign]
+    ctrl.step()
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert step.status == StepStatus.CANCELLED
+    assert ctrl.context.current_step_id is None
+
+
+def test_concurrent_cancellation_is_idempotent() -> None:
+    step = TaskStep("1", "title", "desc")
+    executor = BlockingExecutor()
+    ctrl = OrchestratorController(TaskPlan("Goal", [step]), executor, verifier=TrustedVerifier())
+    worker = Thread(target=ctrl.step)
+    worker.start()
+    assert executor.started.wait(1)
+    cancellers = [Thread(target=ctrl.cancel) for _ in range(2)]
+    for canceller in cancellers:
+        canceller.start()
+    for canceller in cancellers:
+        canceller.join(1)
+    executor.release.set()
+    worker.join(1)
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert ctrl.context.current_step_id is None
+    assert step.status == StepStatus.CANCELLED
+    assert ctrl.context.completed_steps == []
+
+
+def test_cancellation_does_not_unblock_dependencies() -> None:
+    step1 = TaskStep("1", "first", "desc")
+    step2 = TaskStep("2", "second", "desc", dependencies=["1"])
+    executor = BlockingExecutor()
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step1, step2]), executor, verifier=TrustedVerifier()
+    )
+    worker = Thread(target=ctrl.step)
+    worker.start()
+    assert executor.started.wait(1)
+    ctrl.cancel()
+    executor.release.set()
+    worker.join(1)
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert step1.status == StepStatus.CANCELLED
+    assert step2.status == StepStatus.PENDING
+    assert ctrl.context.completed_steps == []
+    assert executor.started.is_set()
+
+
+def test_cancellation_during_verification_preserves_terminal_state() -> None:
+    step = TaskStep("1", "title", "desc")
+    verifier = BlockingVerifier()
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]),
+        MockExecutor({"1": [create_mock_analysis(ResultClassification.SUCCESS)]}),
+        verifier=verifier,
+    )
+    worker = Thread(target=ctrl.step)
+    worker.start()
+    assert verifier.started.wait(1)
+    ctrl.cancel()
+    verifier.release.set()
+    worker.join(1)
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert ctrl.context.current_step_id is None
+    assert ctrl.context.completed_steps == []
+    assert step.status == StepStatus.CANCELLED
+
+
+def test_repeated_cancellation_is_idempotent() -> None:
+    step = TaskStep("1", "title", "desc")
+    ctrl = OrchestratorController(TaskPlan("Goal", [step]), MockExecutor({}))
+    ctrl.cancel()
+    ctrl.cancel()
+    ctrl.cancel()
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert ctrl.context.current_step_id is None
+    assert ctrl.context.completed_steps == []
 
 def test_dependency_blocking() -> None:
     step1 = TaskStep(step_id="1", title="title", description="desc")
