@@ -2,10 +2,18 @@
 
 from typing import Any
 
+import pytest
+
 from velix_agent.analysis.models import AnalysisResult, ResultClassification
 from velix_agent.orchestrator.controller import OrchestratorController
 from velix_agent.orchestrator.models import OrchestratorState, StepExecutionResult
-from velix_agent.planning.models import TaskPlan, TaskStep
+from velix_agent.orchestrator.verification import (
+    EvidenceVerifier,
+    VerificationResult,
+    VerificationStatus,
+)
+from velix_agent.planning.models import StepStatus, TaskPlan, TaskStep
+from velix_agent.workspace.models import WorkspaceContext
 
 
 class MockExecutor:
@@ -22,6 +30,26 @@ class MockExecutor:
         # Pop the first result and return it
         res = res_list.pop(0)
         return StepExecutionResult(step_id=step.step_id, analysis=res)
+
+
+class RaisingExecutor:
+    def execute_step(self, step: TaskStep, budget: Any = None) -> StepExecutionResult:
+        raise RuntimeError("provider secret must not be exposed")
+
+
+class TrustedVerifier:
+    def verify(self, step: TaskStep):
+        return VerificationResult(VerificationStatus.VERIFIED, "trusted test evidence")
+
+
+class ExplodingVerifier:
+    def verify(self, step: TaskStep):
+        raise RuntimeError("secret=should-not-be-recorded")
+
+
+class InterruptingVerifier:
+    def verify(self, step: TaskStep):
+        raise KeyboardInterrupt()
 
 
 def create_mock_analysis(classification: ResultClassification) -> AnalysisResult:
@@ -43,10 +71,106 @@ def test_initial_state() -> None:
     assert ctrl.context.orchestrator_state == OrchestratorState.READY
 
 
+def test_valid_and_invalid_state_transitions() -> None:
+    plan = TaskPlan(goal="Goal", steps=[TaskStep(step_id="1", title="title", description="desc")])
+    ctrl = OrchestratorController(plan=plan, executor=MockExecutor({}))
+
+    ctrl._transition_to(OrchestratorState.EXECUTING)
+    ctrl._transition_to(OrchestratorState.ANALYZING)
+    with pytest.raises(ValueError, match="Invalid orchestrator transition"):
+        ctrl._transition_to(OrchestratorState.PLANNING)
+
+
+def test_terminal_state_cannot_transition_back() -> None:
+    plan = TaskPlan(goal="Goal", steps=[TaskStep(step_id="1", title="title", description="desc")])
+    ctrl = OrchestratorController(plan=plan, executor=MockExecutor({}))
+    ctrl._transition_to(OrchestratorState.COMPLETED)
+
+    with pytest.raises(ValueError, match="Invalid orchestrator transition"):
+        ctrl._transition_to(OrchestratorState.READY)
+
+
+def test_executor_exception_fails_step_safely() -> None:
+    step = TaskStep(step_id="1", title="title", description="desc")
+    ctrl = OrchestratorController(
+        plan=TaskPlan(goal="Goal", steps=[step]), executor=RaisingExecutor()
+    )
+
+    ctrl.step()
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.FAILED
+    assert ctrl.context.current_step_id is None
+    assert step.status.name == "FAILED"
+    assert ctrl.context.failed_steps == ["1"]
+    assert ctrl.context.execution_history[0].error == "Unexpected executor failure (RuntimeError)."
+    assert "provider secret" not in ctrl.context.execution_history[0].error
+
+
+def test_empty_criteria_is_inconclusive_and_does_not_complete() -> None:
+    step = TaskStep("1", "title", "desc")
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]),
+        MockExecutor({"1": [create_mock_analysis(ResultClassification.SUCCESS)]}),
+    )
+
+    ctrl.run()
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.FAILED
+    assert step.status == StepStatus.FAILED
+    assert ctrl.context.execution_history[0].verification.status == VerificationStatus.INCONCLUSIVE
+
+
+def test_verification_exception_is_sanitized_and_clears_current_step() -> None:
+    step = TaskStep("1", "title", "desc", success_criteria=["file exists: result.txt"])
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]),
+        MockExecutor({"1": [create_mock_analysis(ResultClassification.SUCCESS)]}),
+        verifier=ExplodingVerifier(),
+    )
+
+    ctrl.step()
+
+    result = ctrl.context.execution_history[0]
+    assert ctrl.context.orchestrator_state == OrchestratorState.FAILED
+    assert ctrl.context.current_step_id is None
+    assert step.status == StepStatus.FAILED
+    assert result.verification.status == VerificationStatus.INCONCLUSIVE
+    assert "secret=" not in result.verification.reason
+
+
+def test_verification_keyboard_interrupt_propagates() -> None:
+    step = TaskStep("1", "title", "desc", success_criteria=["file exists: result.txt"])
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]),
+        MockExecutor({"1": [create_mock_analysis(ResultClassification.SUCCESS)]}),
+        verifier=InterruptingVerifier(),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        ctrl.step()
+
+
+def test_terminal_bookkeeping_is_idempotent() -> None:
+    step = TaskStep(step_id="1", title="title", description="desc")
+    ctrl = OrchestratorController(
+        plan=TaskPlan(goal="Goal", steps=[step]), executor=MockExecutor({})
+    )
+
+    ctrl._complete_step(step)
+    ctrl._complete_step(step)
+    assert ctrl.context.completed_steps == ["1"]
+
+    ctrl.context.orchestrator_state = OrchestratorState.READY
+    ctrl._fail_step(step)
+    ctrl._fail_step(step)
+    assert ctrl.context.failed_steps == ["1"]
+    assert ctrl.context.completed_steps == []
+
+
 def test_successful_step() -> None:
     plan = TaskPlan(goal="Goal", steps=[TaskStep(step_id="1", title="title", description="desc")])
     executor = MockExecutor({"1": [create_mock_analysis(ResultClassification.SUCCESS)]})
-    ctrl = OrchestratorController(plan=plan, executor=executor)
+    ctrl = OrchestratorController(plan=plan, executor=executor, verifier=TrustedVerifier())
 
     ctrl.run()
     assert ctrl.context.orchestrator_state == OrchestratorState.COMPLETED
@@ -63,7 +187,7 @@ def test_dependency_ordering() -> None:
         "1": [create_mock_analysis(ResultClassification.SUCCESS)],
         "2": [create_mock_analysis(ResultClassification.SUCCESS)]
     })
-    ctrl = OrchestratorController(plan=plan, executor=executor)
+    ctrl = OrchestratorController(plan=plan, executor=executor, verifier=TrustedVerifier())
 
     ctrl.step()
     assert "1" in ctrl.context.completed_steps
@@ -84,7 +208,7 @@ def test_retryable_failure() -> None:
             create_mock_analysis(ResultClassification.SUCCESS)
         ]
     })
-    ctrl = OrchestratorController(plan=plan, executor=executor)
+    ctrl = OrchestratorController(plan=plan, executor=executor, verifier=TrustedVerifier())
 
     ctrl.step()
 
@@ -197,6 +321,83 @@ def test_dependency_blocking() -> None:
     assert "1" in ctrl.context.blocked_steps
     assert "2" not in ctrl.context.completed_steps
     assert executor.call_counts.get("2", 0) == 0
+
+
+def test_success_without_expected_file_is_not_completed(tmp_path) -> None:
+    original = tmp_path / "original"
+    active = tmp_path / "active"
+    original.mkdir()
+    active.mkdir()
+    step = TaskStep("1", "write", "write", success_criteria=["required file: result.txt"])
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]),
+        MockExecutor({"1": [create_mock_analysis(ResultClassification.SUCCESS)]}),
+        workspace_context=WorkspaceContext.from_shadow(original, active), max_step_retries=0,
+    )
+    ctrl.run()
+    assert ctrl.context.orchestrator_state == OrchestratorState.FAILED
+    assert ctrl.context.execution_history[0].verification.status == VerificationStatus.FAILED
+
+
+def test_success_criteria_file_is_verified(tmp_path) -> None:
+    original = tmp_path / "original"
+    active = tmp_path / "active"
+    original.mkdir()
+    active.mkdir()
+    (active / "result.txt").write_text("ok")
+    step = TaskStep("1", "write", "write", success_criteria=["file exists: result.txt"])
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]),
+        MockExecutor({"1": [create_mock_analysis(ResultClassification.SUCCESS)]}),
+        workspace_context=WorkspaceContext.from_shadow(original, active),
+    )
+    ctrl.run()
+    assert ctrl.context.orchestrator_state == OrchestratorState.COMPLETED
+    assert ctrl.context.execution_history[0].verification.status == VerificationStatus.VERIFIED
+
+
+def test_inconclusive_criteria_fails_without_claiming_success() -> None:
+    step = TaskStep("1", "work", "work", success_criteria=["the output is correct"])
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]),
+        MockExecutor({"1": [create_mock_analysis(ResultClassification.SUCCESS)]}),
+    )
+    ctrl.run()
+    result = ctrl.context.execution_history[0]
+    assert ctrl.context.orchestrator_state == OrchestratorState.FAILED
+    assert result.verification.status == VerificationStatus.INCONCLUSIVE
+
+
+def test_invalidated_workspace_is_inconclusive(tmp_path) -> None:
+    original = tmp_path / "original"
+    active = tmp_path / "active"
+    original.mkdir()
+    active.mkdir()
+    context = WorkspaceContext.from_shadow(original, active)
+    context.invalidate()
+    result = EvidenceVerifier(context).verify(
+        TaskStep("1", "work", "work", success_criteria=["file exists: result.txt"])
+    )
+    assert result.status == VerificationStatus.INCONCLUSIVE
+
+
+def test_verification_failure_retries_with_bound(tmp_path) -> None:
+    original = tmp_path / "original"
+    active = tmp_path / "active"
+    original.mkdir()
+    active.mkdir()
+    step = TaskStep("1", "write", "write", success_criteria=["required file: result.txt"])
+    executor = MockExecutor({"1": [
+        create_mock_analysis(ResultClassification.SUCCESS),
+        create_mock_analysis(ResultClassification.SUCCESS),
+    ]})
+    ctrl = OrchestratorController(
+        TaskPlan("Goal", [step]), executor,
+        workspace_context=WorkspaceContext.from_shadow(original, active), max_step_retries=1,
+    )
+    ctrl.run()
+    assert ctrl.context.orchestrator_state == OrchestratorState.FAILED
+    assert executor.call_counts["1"] == 1
 
 
 def test_capability_unavailable() -> None:

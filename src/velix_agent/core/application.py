@@ -87,6 +87,15 @@ class AutonomousCodingLoop:
                 lifecycle="host",
             )
 
+        test_runner = None
+        if self.planner.sandbox_manager is not None:
+            from velix_agent.test_runner.runner import DynamicTestRunner
+
+            test_runner = DynamicTestRunner(
+                sandbox_manager=self.planner.sandbox_manager,
+                workspace_root=workspace_context.require_active(),
+            )
+
         controller = OrchestratorController(
             plan=plan,
             executor=executor,
@@ -94,6 +103,7 @@ class AutonomousCodingLoop:
             sandbox_manager=self.planner.sandbox_manager,
             limits=limits,
             workspace_context=workspace_context,
+            test_runner=test_runner,
         )
 
         # 4. Run loop (with optional shadow workspace isolation)
