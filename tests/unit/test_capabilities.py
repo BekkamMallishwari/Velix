@@ -1,6 +1,9 @@
+import sys
+
+import pytest
+
 from velix_agent.capabilities import CapabilityStatus, normalize_status
 from velix_agent.runtime.models import RuntimeStatus
-from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
 from velix_agent.sandbox.policy import SandboxCapabilities
 
 
@@ -37,7 +40,10 @@ def test_capability_contract_exposes_all_backend_fields() -> None:
     assert caps.supported("timeout")
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS capability test requires Darwin")
 def test_macos_executable_presence_is_not_operational_support(monkeypatch) -> None:
+    from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
+
     monkeypatch.setattr("platform.system", lambda: "Darwin")
     monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/sandbox-exec")
     monkeypatch.setattr(
@@ -63,7 +69,10 @@ def test_macos_executable_presence_is_not_operational_support(monkeypatch) -> No
     assert not caps.supported("network_isolation")
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS capability test requires Darwin")
 def test_macos_operational_probe_reports_usable_isolation(monkeypatch) -> None:
+    from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
+
     monkeypatch.setattr("platform.system", lambda: "Darwin")
     monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/sandbox-exec")
     monkeypatch.setattr(

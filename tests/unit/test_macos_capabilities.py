@@ -1,5 +1,6 @@
 import ast
 import inspect
+import sys
 import textwrap
 import threading
 from pathlib import Path
@@ -7,6 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+if sys.platform != "darwin":
+    pytest.skip("macOS capability tests require Darwin", allow_module_level=True)
 
 from velix_agent.sandbox.backends import macos
 from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
