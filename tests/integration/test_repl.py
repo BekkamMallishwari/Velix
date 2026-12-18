@@ -515,6 +515,9 @@ class TestAutoCommand:
 
         runtime = _make_runtime()
         runtime.workspace_root = tmp_path
+        shadow_root = runtime.shadow_manager.create_shadow()
+        object.__setattr__(runtime.workspace_context, "active_root", shadow_root)
+        object.__setattr__(runtime.workspace_context, "lifecycle", "active")
 
         mock_pipeline = MagicMock()
         mock_pipeline.run.return_value = SelfCorrectionResult(
@@ -538,6 +541,9 @@ class TestAutoCommand:
             lambda **kwargs: mock_pipeline,
         )
 
-        assert dispatch(runtime, "/auto fix the math bug") is True
-        output = _get_output(runtime)
-        assert "Pipeline succeeded in 1 attempt" in output
+        try:
+            assert dispatch(runtime, "/auto fix the math bug") is True
+            output = _get_output(runtime)
+            assert "Pipeline succeeded in 1 attempt" in output
+        finally:
+            runtime.shadow_manager.discard()

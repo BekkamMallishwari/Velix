@@ -20,6 +20,21 @@ from velix_agent.sandbox.result import (
 )
 
 
+def _require_operational_native_sandbox(manager: SandboxManager) -> None:
+    """Skip native-execution tests only when Darwin Seatbelt cannot be applied."""
+    if platform.system() != "Darwin" or manager.backend is None:
+        return
+    diagnostics_method = getattr(manager.backend, "platform_diagnostics", None)
+    if diagnostics_method is None:
+        return
+    diagnostics = diagnostics_method()
+    if diagnostics.get("operational_sandbox") is False:
+        pytest.skip(
+            "requires operational macOS Seatbelt; "
+            "host reports sandbox_apply unavailable"
+        )
+
+
 def test_sandbox_unsupported_platform(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # Force platform.system() to return something unsupported
     monkeypatch.setattr(platform, "system", lambda: "UnknownOS")
@@ -116,6 +131,7 @@ def test_sandbox_capabilities() -> None:
 )
 def test_sandbox_cross_platform_basic_execution(tmp_path: Path) -> None:
     manager = SandboxManager()
+    _require_operational_native_sandbox(manager)
     # Basic execution is distinct from network policy enforcement.  If network
     # isolation is unavailable, explicitly allow network rather than treating
     # NOT_AVAILABLE as equivalent to SUPPORTED.
@@ -133,7 +149,8 @@ def test_sandbox_cross_platform_basic_execution(tmp_path: Path) -> None:
 )
 def test_sandbox_cross_platform_timeout(tmp_path: Path) -> None:
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
 
     _test_python = sys.executable
 
@@ -156,7 +173,8 @@ def test_sandbox_cross_platform_timeout(tmp_path: Path) -> None:
 def test_sandbox_cross_platform_workspace_restriction(tmp_path: Path) -> None:
     # Basic check that the process starts in the workspace
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
 
     _test_python = sys.executable
 
@@ -176,18 +194,19 @@ def test_sandbox_cross_platform_workspace_restriction(tmp_path: Path) -> None:
 )
 def test_sandbox_network_isolation_enforcement(tmp_path: Path) -> None:
     manager = SandboxManager()
+    _require_operational_native_sandbox(manager)
     caps = manager.get_capabilities()
 
-    if caps.network_isolation == "UNSUPPORTED":
+    if caps.network_isolation != "SUPPORTED":
         # Must fail if we demand network isolation (allow_network=False)
         with pytest.raises(
             SandboxError,
             match=(
                 r"Capability '.*' is required in STRICT mode but is "
-                r"(UNSUPPORTED|PARTIALLY_SUPPORTED)"
+                r"(UNSUPPORTED|NOT_AVAILABLE|PARTIALLY_SUPPORTED)"
             )
         ):
-            manager.execute(["echo", "hello"], tmp_path, allow_network=False)
+            manager.execute(["echo", "hello"], tmp_path, allow_network=False, mode="STRICT")
 
         # Must succeed if we accept the risk (allow_network=True)
         result = manager.execute(["echo", "hello"], tmp_path, allow_network=True, mode="BALANCED")
@@ -195,6 +214,53 @@ def test_sandbox_network_isolation_enforcement(tmp_path: Path) -> None:
     else:
         # Must succeed with strict isolation (allow_network=False)
         result = manager.execute(["echo", "hello"], tmp_path, allow_network=False, mode="BALANCED")
+        assert result.exit_code == 0
+
+
+@pytest.mark.parametrize(
+    "network_status",
+    ["SUPPORTED", "NOT_AVAILABLE", "UNSUPPORTED", "PARTIALLY_SUPPORTED"],
+)
+def test_network_capability_statuses_are_fail_closed(
+    network_status: str, tmp_path: Path
+) -> None:
+    """Only verified network isolation may satisfy a deny-network policy."""
+    manager = SandboxManager()
+    caps = SandboxCapabilities(
+        filesystem_isolation="SUPPORTED",
+        network_isolation=network_status,
+        cpu_limit="SUPPORTED",
+        memory_limit="SUPPORTED",
+        process_limit="SUPPORTED",
+        timeout="SUPPORTED",
+        output_limit="SUPPORTED",
+        secret_filtering="SUPPORTED",
+        disk_limit="SUPPORTED",
+        runtime_isolation="SUPPORTED",
+        observability="SUPPORTED",
+        security_hardening="SUPPORTED",
+    )
+    mock_backend = MagicMock()
+    mock_backend.get_capabilities.return_value = caps
+    mock_backend.execute.return_value = SandboxResult(
+        stdout="", stderr="", exit_code=0, command=["echo", "hello"]
+    )
+    manager.backend = mock_backend
+
+    if network_status == "SUPPORTED":
+        result = manager.execute(
+            ["echo", "hello"], tmp_path, allow_network=False, mode="STRICT"
+        )
+        assert result.exit_code == 0
+        mock_backend.execute.assert_called_once()
+    else:
+        with pytest.raises(SandboxError, match="network_isolation"):
+            manager.execute(
+                ["echo", "hello"], tmp_path, allow_network=False, mode="STRICT"
+            )
+        result = manager.execute(
+            ["echo", "hello"], tmp_path, allow_network=True, mode="BALANCED"
+        )
         assert result.exit_code == 0
 
 
@@ -363,7 +429,8 @@ def test_backend_read_stream_output_limits() -> None:
 )
 def test_sandbox_functional_small_output_limit(tmp_path: Path) -> None:
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     result = manager.execute(
@@ -391,7 +458,8 @@ def test_sandbox_functional_small_output_limit(tmp_path: Path) -> None:
 )
 def test_sandbox_functional_large_output_limit_no_truncation(tmp_path: Path) -> None:
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     result = manager.execute(
@@ -413,7 +481,8 @@ def test_sandbox_functional_large_output_limit_no_truncation(tmp_path: Path) -> 
 )
 def test_sandbox_functional_zero_output_limit(tmp_path: Path) -> None:
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     # Case A: command emits data with limit=0 -> truncated, no original data
@@ -450,7 +519,8 @@ def test_sandbox_functional_zero_output_limit(tmp_path: Path) -> None:
 )
 def test_sandbox_functional_independent_stream_limits(tmp_path: Path) -> None:
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     code = (
@@ -481,7 +551,8 @@ def test_sandbox_functional_independent_stream_limits(tmp_path: Path) -> None:
 )
 def test_sandbox_functional_continuous_output_timeout_and_memory_bounded(tmp_path: Path) -> None:
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     code = (
@@ -513,7 +584,8 @@ def test_sandbox_functional_output_exact_boundary(tmp_path: Path) -> None:
     from velix_agent.sandbox.result import OUTPUT_TRUNCATION_MARKER
 
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     # Write exactly 50 bytes in binary to avoid OS-dependent newline (CRLF) translation
@@ -541,7 +613,8 @@ def test_sandbox_functional_output_boundary_plus_one(tmp_path: Path) -> None:
     from velix_agent.sandbox.result import OUTPUT_TRUNCATION_MARKER
 
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     # Write exactly 51 bytes in binary to avoid OS-dependent newline (CRLF) translation
@@ -572,7 +645,8 @@ def test_sandbox_functional_output_utf8_multibyte_truncation(tmp_path: Path) -> 
     from velix_agent.sandbox.result import OUTPUT_TRUNCATION_MARKER
 
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     # '日' is 3 bytes in UTF-8 (b'\xe6\x97\xa5'). 10 '日's = 30 bytes.
@@ -630,7 +704,8 @@ def test_sandbox_functional_stderr_exact_boundary_and_truncation(tmp_path: Path)
     from velix_agent.sandbox.result import OUTPUT_TRUNCATION_MARKER
 
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     # 1. Stderr exact boundary: 50 bytes with limit 50 -> not truncated
@@ -690,7 +765,7 @@ def test_sandbox_cpu_limit_defaults_are_false(tmp_path: Path) -> None:
         # allow_network must be explicitly True to satisfy policy capability validation.
         # This allows testing the default forwarding of cpu_limit without triggering
         # unrelated network isolation rejections on Windows.
-        allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+        allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
         manager.execute(["echo", "hi"], tmp_path, mode="BALANCED", allow_network=allow_net)
         assert mock_backend.execute.called
         call_policy = mock_backend.execute.call_args[0][1]
@@ -789,7 +864,8 @@ def test_sandbox_explicit_cpu_limit_balanced_mode_tolerates_partial(tmp_path: Pa
 def test_sandbox_timeout_with_detached_descendant(tmp_path: Path) -> None:
     """Verify timeout handling returns boundedly even if a descendant detaches and survives."""
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     pid_file = tmp_path / "descendant.pid"
@@ -854,7 +930,8 @@ def test_sandbox_timeout_with_detached_descendant(tmp_path: Path) -> None:
 def test_sandbox_normal_root_exit_with_background_descendant(tmp_path: Path) -> None:
     """Verify normal root exit returns boundedly and captures output when descendant survives."""
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
     _test_python = sys.executable
 
     pid_file = tmp_path / "descendant_normal.pid"
@@ -998,7 +1075,8 @@ def test_sandbox_workspace_root_rejects_empty_or_whitespace() -> None:
 def test_sandbox_workspace_root_accepts_valid_nested_directory(tmp_path: Path) -> None:
     """Valid nested project directories must be accepted and successfully executed."""
     manager = SandboxManager()
-    allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+    _require_operational_native_sandbox(manager)
+    allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
 
     nested_ws = tmp_path / "projects" / "my_app"
     nested_ws.mkdir(parents=True)
@@ -1412,7 +1490,7 @@ def test_sandbox_command_validation_rejects_invalid_types_and_empty(
 
     # 5. Valid command passes command validation
     if manager.backend:
-        allow_net = manager.get_capabilities().network_isolation == "UNSUPPORTED"
+        allow_net = manager.get_capabilities().network_isolation != "SUPPORTED"
         monkeypatch.setattr(
             manager.backend,
             "execute",

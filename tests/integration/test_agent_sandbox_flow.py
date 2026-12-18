@@ -1,3 +1,5 @@
+import pytest
+
 from velix_agent.core.agent import Agent
 from velix_agent.core.session import Session
 from velix_agent.providers.mock import MockProvider
@@ -12,6 +14,12 @@ def test_agent_sandbox_integration_flow(tmp_path):
     workspace.mkdir()
 
     sandbox_manager = SandboxManager()
+    caps = sandbox_manager.get_capabilities()
+    if caps.filesystem_isolation != "SUPPORTED":
+        pytest.skip(
+            "requires verified filesystem-isolated sandbox execution; "
+            f"backend reports {caps.filesystem_isolation}"
+        )
     run_cmd_tool = RunCommandTool(sandbox=sandbox_manager, workspace_root=workspace)
 
     registry = ToolRegistry()
