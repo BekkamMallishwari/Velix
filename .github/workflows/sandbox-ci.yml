@@ -97,7 +97,7 @@ jobs:
               from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
               diagnostics = MacOSSandboxBackend.platform_diagnostics()
               print('macOS platform diagnostics:', diagnostics)
-              for field in ('sandbox_exec_executable', 'seatbelt_backend', 'operational_sandbox'):
+              for field in ('sandbox_exec_executable', 'seatbelt_backend', 'operational_sandbox', 'generated_profile_filesystem_isolation', 'generated_profile_network_isolation'):
                   assert diagnostics[field] is True, f'{field} must be True, got {diagnostics[field]!r}'
           caps = SandboxManager().get_capabilities()
           print('filesystem_isolation :', caps.filesystem_isolation)

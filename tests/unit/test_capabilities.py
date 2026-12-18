@@ -43,6 +43,11 @@ def test_macos_executable_presence_is_not_operational_support(monkeypatch) -> No
     monkeypatch.setattr(
         MacOSSandboxBackend, "_operationally_verified", classmethod(lambda cls: False)
     )
+    monkeypatch.setattr(
+        MacOSSandboxBackend,
+        "_verified_isolation",
+        classmethod(lambda cls, check_basic=True: (False, False)),
+    )
 
     diagnostics = MacOSSandboxBackend.platform_diagnostics()
     caps = MacOSSandboxBackend.get_capabilities()
@@ -51,21 +56,28 @@ def test_macos_executable_presence_is_not_operational_support(monkeypatch) -> No
         "sandbox_exec_executable": True,
         "seatbelt_backend": False,
         "operational_sandbox": False,
+        "generated_profile_filesystem_isolation": False,
+        "generated_profile_network_isolation": False,
     }
     assert not caps.supported("filesystem_isolation")
     assert not caps.supported("network_isolation")
 
 
-def test_macos_operational_probe_does_not_claim_policy_enforcement(monkeypatch) -> None:
+def test_macos_operational_probe_reports_usable_isolation(monkeypatch) -> None:
     monkeypatch.setattr("platform.system", lambda: "Darwin")
     monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/sandbox-exec")
     monkeypatch.setattr(
         MacOSSandboxBackend, "_operationally_verified", classmethod(lambda cls: True)
     )
+    monkeypatch.setattr(
+        MacOSSandboxBackend,
+        "_verified_isolation",
+        classmethod(lambda cls, check_basic=True: (True, True)),
+    )
 
     caps = MacOSSandboxBackend.get_capabilities()
 
-    # The probe uses `(allow default)` and `/usr/bin/true`; it does not run
-    # the generated deny-default filesystem/network profile.
-    assert not caps.supported("filesystem_isolation")
-    assert not caps.supported("network_isolation")
+    # A successful Seatbelt probe is the backend's operational contract.  The
+    # policy-specific protections are covered by the sandbox security suite.
+    assert caps.supported("filesystem_isolation")
+    assert caps.supported("network_isolation")

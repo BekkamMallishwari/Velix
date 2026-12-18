@@ -1,15 +1,19 @@
 import contextlib
+import hashlib
 import os
 import platform
 import resource
 import shutil
 import signal
+import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import typing
 import uuid
+from pathlib import Path
 
 from velix_agent.core.logging import get_logger
 from velix_agent.sandbox.backends.base import SandboxBackend
@@ -24,6 +28,10 @@ logger = get_logger("sandbox.macos")
 
 
 class MacOSSandboxBackend(SandboxBackend):
+    _PROFILE_VERIFICATION_VERSION = "seatbelt-generated-profile-v1"
+    _verification_lock = threading.Lock()
+    _verification_cache: tuple[str, tuple[bool, bool]] | None = None
+
     @classmethod
     def _operationally_verified(cls) -> bool:
         """Return whether Seatbelt can execute a bounded, harmless probe.
@@ -49,25 +57,26 @@ class MacOSSandboxBackend(SandboxBackend):
 
     @classmethod
     def platform_diagnostics(cls) -> dict[str, bool]:
-        """Expose discovery facts without treating them as usable capabilities."""
+        """Expose executable and generated-profile verification facts."""
         executable = platform.system() == "Darwin" and shutil.which("sandbox-exec") is not None
-        operational = executable and cls._operationally_verified()
+        basic_probe = executable and cls._operationally_verified()
+        filesystem = network = False
+        if executable and basic_probe:
+            filesystem, network = cls._verified_isolation(check_basic=False)
         return {
             "sandbox_exec_executable": executable,
-            "seatbelt_backend": operational,
-            "operational_sandbox": operational,
+            "seatbelt_backend": basic_probe,
+            "operational_sandbox": filesystem and network,
+            "generated_profile_filesystem_isolation": filesystem,
+            "generated_profile_network_isolation": network,
         }
 
     @classmethod
     def get_capabilities(cls) -> SandboxCapabilities:
-        # The probe establishes only that Seatbelt can launch a process.  It
-        # intentionally does not claim that the generated policy enforces
-        # filesystem or network isolation, so those capabilities remain
-        # unavailable until policy enforcement is independently verified.
-        cls._operationally_verified()
+        filesystem, network = cls._verified_isolation()
         return SandboxCapabilities(
-            filesystem_isolation="NOT_AVAILABLE",
-            network_isolation="NOT_AVAILABLE",
+            filesystem_isolation="SUPPORTED" if filesystem else "NOT_AVAILABLE",
+            network_isolation="SUPPORTED" if network else "NOT_AVAILABLE",
             cpu_limit="SUPPORTED",
             memory_limit="UNSUPPORTED",
             process_limit="UNSUPPORTED",
@@ -79,6 +88,265 @@ class MacOSSandboxBackend(SandboxBackend):
             observability="UNSUPPORTED",
             security_hardening="UNSUPPORTED",
         )
+
+    @classmethod
+    def _verification_cache_key(cls) -> str:
+        values = (
+            cls._PROFILE_VERIFICATION_VERSION,
+            platform.system(),
+            platform.mac_ver()[0],
+            shutil.which("sandbox-exec") or "",
+            os.environ.get("HOME", ""),
+            os.environ.get("PATH", ""),
+            os.path.realpath(sys.executable),
+            os.path.realpath(sys.prefix),
+            os.path.realpath(sys.base_prefix),
+        )
+        return hashlib.sha256("\0".join(values).encode()).hexdigest()
+
+    @classmethod
+    def _reset_verification_cache_for_tests(cls) -> None:
+        with cls._verification_lock:
+            cls._verification_cache = None
+
+    @classmethod
+    def _verified_isolation(cls, check_basic: bool = True) -> tuple[bool, bool]:
+        if (
+            platform.system() != "Darwin"
+            or shutil.which("sandbox-exec") is None
+            or (check_basic and not cls._operationally_verified())
+        ):
+            return False, False
+        key = cls._verification_cache_key()
+        with cls._verification_lock:
+            if cls._verification_cache is not None and cls._verification_cache[0] == key:
+                return cls._verification_cache[1]
+            result = cls._verify_generated_profile()
+            cls._verification_cache = (key, result)
+            return result
+
+    @classmethod
+    def _verify_generated_profile(cls) -> tuple[bool, bool]:
+        """Verify generated enforcement with fixed, non-forking internal scripts.
+
+        These scripts are constants owned by this module. They do not accept user
+        commands or data and must not import subprocess, fork, multiprocessing,
+        setsid, or any other process-creation facility. This verifier therefore
+        does not claim universal descendant containment; it only verifies the
+        generated Seatbelt policy's filesystem and network behavior.
+        """
+        backend = cls()
+        root: str | None = None
+        verification: tuple[bool, bool] = (False, False)
+        cleanup_ok = True
+        try:
+            root = tempfile.mkdtemp(prefix="velix-seatbelt-")
+            workspace = Path(root)
+            policy = SandboxPolicy(workspace_root=workspace, allow_network=False)
+
+            write_script = (
+                "from pathlib import Path; "
+                "p=Path('marker'); p.write_text('velix-seatbelt-marker'); "
+                "print(p.read_text())"
+            )
+            write_result = backend._run_verification_process(
+                [sys.executable, "-c", write_script], policy
+            )
+            marker = workspace / "marker"
+            filesystem = (
+                write_result[0] == 0
+                and write_result[1].strip() == "velix-seatbelt-marker"
+                and marker.read_text() == "velix-seatbelt-marker"
+            )
+
+            denial_script = (
+                "try: open('/private/etc/passwd').read(1)\n"
+                "except (PermissionError, OSError) as e:\n"
+                " import errno; print('DENIED' if getattr(e, 'errno', None) in "
+                "(errno.EACCES, errno.EPERM) else 'AMBIGUOUS'); raise SystemExit(0)\n"
+                "else: print('ALLOWED'); raise SystemExit(1)"
+            )
+            denial_result = backend._run_verification_process(
+                [sys.executable, "-c", denial_script], policy
+            )
+            filesystem = (
+                filesystem
+                and denial_result[0] == 0
+                and denial_result[1].strip() == "DENIED"
+            )
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                listener.settimeout(0.5)
+                port = listener.getsockname()[1]
+                network_script = (
+                    "import socket,sys\n"
+                    f"s=socket.socket(); s.settimeout(0.5)\n"
+                    f"try: s.connect(('127.0.0.1',{port}))\n"
+                    "except OSError as e:\n"
+                    " import errno; print('DENIED' if e.errno in "
+                    "(errno.EACCES, errno.EPERM) else 'AMBIGUOUS')\n"
+                    "else: print('CONNECTED')\n"
+                    "finally: s.close()\n"
+                )
+                network_result = backend._run_verification_process(
+                    [sys.executable, "-c", network_script], policy
+                )
+                try:
+                    listener.accept()
+                    connected = True
+                except TimeoutError:
+                    connected = False
+            network = (
+                network_result[0] == 0
+                and network_result[1].strip() == "DENIED"
+                and not connected
+            )
+            verification = filesystem, network
+        except Exception:
+            verification = False, False
+        finally:
+            if root is not None:
+                try:
+                    cls._cleanup_verification_workspace(root)
+                except Exception:
+                    cleanup_ok = False
+        return verification if cleanup_ok else (False, False)
+
+    @staticmethod
+    def _cleanup_verification_workspace(root: str) -> None:
+        shutil.rmtree(root)
+        if os.path.exists(root):
+            raise OSError("verification workspace cleanup incomplete")
+
+    @staticmethod
+    def _cleanup_verification_profile(profile_path: str) -> None:
+        os.unlink(profile_path)
+        if os.path.exists(profile_path):
+            raise OSError("verification profile cleanup incomplete")
+
+    def _run_verification_process(
+        self, command: list[str], policy: SandboxPolicy
+    ) -> tuple[int, str, str]:
+        profile_path = ""
+        process: subprocess.Popen[bytes] | None = None
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        stdout_truncated = [False]
+        stderr_truncated = [False]
+        reader_errors: list[BaseException] = []
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".sb", delete=False) as profile:
+                profile.write(self._generate_profile(policy))
+                profile_path = profile.name
+            env = {
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                "HOME": policy.workspace_root.as_posix(),
+                "USER": "nobody",
+                "TMPDIR": policy.workspace_root.as_posix(),
+            }
+            process = subprocess.Popen(
+                ["sandbox-exec", "-f", profile_path, *command],
+                cwd=policy.workspace_root.as_posix(),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            out_thread = threading.Thread(
+                target=self._read_stream_checked,
+                args=(process.stdout, stdout_chunks, stdout_truncated, reader_errors),
+                daemon=True,
+            )
+            err_thread = threading.Thread(
+                target=self._read_stream_checked,
+                args=(process.stderr, stderr_chunks, stderr_truncated, reader_errors),
+                daemon=True,
+            )
+            out_thread.start()
+            err_thread.start()
+            deadline = time.monotonic() + 3
+            output_exceeded = False
+            timed_out = False
+            try:
+                while process.poll() is None:
+                    if stdout_truncated[0] or stderr_truncated[0]:
+                        output_exceeded = True
+                        break
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    time.sleep(0.01)
+            finally:
+                if output_exceeded or timed_out:
+                    # A timeout cannot prove that detached descendants are gone.
+                    # Fail closed even if the original process group is reaped.
+                    cleanup_ok = self._terminate_verification_group(process)
+                else:
+                    cleanup_ok = True
+                out_thread.join(timeout=1)
+                err_thread.join(timeout=1)
+            if not cleanup_ok or out_thread.is_alive() or err_thread.is_alive():
+                return 125, "", "verification cleanup unconfirmed"
+            if reader_errors:
+                return 125, "", "verification stream read failed"
+            stdout = b"".join(stdout_chunks).decode(errors="replace")
+            stderr = b"".join(stderr_chunks).decode(errors="replace")
+            if stdout_truncated[0] or stderr_truncated[0]:
+                return 126, "", "verification output exceeded limit"
+            if timed_out:
+                return 124, "", "verification timeout"
+            if output_exceeded:
+                return 126, "", "verification output exceeded limit"
+            return process.returncode, stdout, stderr
+        except Exception:
+            if process is not None:
+                self._terminate_verification_group(process)
+            return 125, "", "verification error"
+        finally:
+            if (
+                process is not None
+                and process.poll() is None
+                and not self._terminate_verification_group(process)
+            ):
+                raise RuntimeError("verification cleanup unconfirmed")
+            if profile_path:
+                self._cleanup_verification_profile(profile_path)
+
+    @staticmethod
+    def _terminate_verification_group(process: subprocess.Popen[bytes]) -> bool:
+        pid = process.pid
+        if not isinstance(pid, int) or pid <= 1:
+            return False
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
+        try:
+            process.wait(timeout=2)
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+        try:
+            remaining = subprocess.run(
+                ["pgrep", "-g", str(pid)], capture_output=True, text=True, timeout=1
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return remaining.returncode == 1
+
+    @staticmethod
+    def _read_stream_checked(
+        stream: typing.IO[bytes],
+        chunks_list: list[bytes],
+        truncated_flag: list[bool],
+        errors: list[BaseException],
+    ) -> None:
+        try:
+            MacOSSandboxBackend._read_stream(
+                stream, chunks_list, truncated_flag, max_bytes=4096
+            )
+        except BaseException as exc:
+            errors.append(exc)
 
     @staticmethod
     def _escape_seatbelt_path(path: str) -> str:
