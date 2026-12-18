@@ -30,16 +30,7 @@ from velix_agent.sandbox.result import SandboxResult
 from velix_agent.tools.registry import create_default_tool_registry
 from velix_agent.workspace.models import SeedErrorKind, SeedingFailedError
 from velix_agent.workspace.seeder import reliable_rmtree, seed_shadow
-from velix_agent.workspace.session import ShadowWorkspaceSession
-
-
-def _require_sandbox_backed_loop() -> None:
-    caps = SandboxManager().get_capabilities()
-    if caps.filesystem_isolation != "SUPPORTED":
-        pytest.skip(
-            "requires verified filesystem-isolated autonomous sandbox loop; "
-            f"backend reports {caps.filesystem_isolation}"
-        )
+from velix_agent.workspace.session import ShadowWorkspaceManager, ShadowWorkspaceSession
 
 
 class MockSandboxManager(SandboxManager):
@@ -215,10 +206,12 @@ class LoopInspectionPlanner:
         plan: TaskPlan,
         sandbox_manager: Any = None,
         runtime_manager: Any = None,
+        shadow_manager: ShadowWorkspaceManager | None = None,
     ) -> None:
         self.plan = plan
         self.sandbox_manager = sandbox_manager
         self.runtime_manager = runtime_manager
+        self.shadow_manager = shadow_manager
 
     def create_plan(self, user_request: str) -> TaskPlan:
         return self.plan
@@ -264,7 +257,6 @@ def test_autonomous_coding_loop_shadow_mode_wiring_and_restoration(tmp_path):
     4. Restores both agent.cwd and agent.tool_registry to their original references on completion.
     5. Cleans up the temporary shadow workspace directory.
     """
-    _require_sandbox_backed_loop()
     host_ws = tmp_path / "host"
     host_ws.mkdir()
     (host_ws / "host_code.py").write_text("print('host')")
@@ -302,7 +294,7 @@ def test_autonomous_coding_loop_shadow_mode_wiring_and_restoration(tmp_path):
             success_criteria=["file exists: shadow_output.txt"],
         )],
     )
-    planner = LoopInspectionPlanner(plan)
+    planner = LoopInspectionPlanner(plan, shadow_manager=ShadowWorkspaceManager(host_ws))
     loop = AutonomousCodingLoop(agent=agent, planner=planner)
 
     state = loop.run("execute task in shadow")
@@ -338,7 +330,6 @@ def test_autonomous_coding_loop_shadow_mode_exception_restores_state(tmp_path):
     2. The temporary shadow workspace is destroyed.
     3. The host workspace remains intact.
     """
-    _require_sandbox_backed_loop()
     host_ws = tmp_path / "host"
     host_ws.mkdir()
     (host_ws / "keep.py").write_text("KEEP_HOST_DATA")
@@ -360,7 +351,7 @@ def test_autonomous_coding_loop_shadow_mode_exception_restores_state(tmp_path):
         goal="shadow_fail_test",
         steps=[TaskStep(step_id="step_1", title="failing_step", description="will crash")],
     )
-    planner = LoopInspectionPlanner(plan)
+    planner = LoopInspectionPlanner(plan, shadow_manager=ShadowWorkspaceManager(host_ws))
     loop = AutonomousCodingLoop(agent=agent, planner=planner)
 
     with pytest.raises(RuntimeError, match="Simulated unhandled execution crash"):
@@ -388,7 +379,6 @@ def test_autonomous_coding_loop_default_non_shadow_mode_unchanged(tmp_path):
     1. agent.cwd and agent.tool_registry remain bound to the host workspace throughout.
     2. Tool writes happen directly in the host workspace.
     """
-    _require_sandbox_backed_loop()
     host_ws = tmp_path / "host"
     host_ws.mkdir()
 
@@ -420,7 +410,7 @@ def test_autonomous_coding_loop_default_non_shadow_mode_unchanged(tmp_path):
             success_criteria=["file exists: direct.txt"],
         )],
     )
-    planner = LoopInspectionPlanner(plan)
+    planner = LoopInspectionPlanner(plan, shadow_manager=ShadowWorkspaceManager(host_ws))
     loop = AutonomousCodingLoop(agent=agent, planner=planner)
 
     state = loop.run("direct execution")
@@ -502,7 +492,7 @@ def test_autonomous_coding_loop_aborts_when_seeding_fails(tmp_path, monkeypatch)
         goal="fail_seed",
         steps=[TaskStep(step_id="step_1", title="step", description="desc")],
     )
-    planner = LoopInspectionPlanner(plan)
+    planner = LoopInspectionPlanner(plan, shadow_manager=ShadowWorkspaceManager(host_ws))
     loop = AutonomousCodingLoop(agent=agent, planner=planner)
 
     # Invalidate seeding by injecting a fatal SeedError
@@ -624,7 +614,6 @@ def test_e2e_sample_project_shadow_mode_disabled(tmp_path):
     End-to-end test on sample project with shadow mode DISABLED:
     Agent tool writes and edits apply directly to the host sample project.
     """
-    _require_sandbox_backed_loop()
     sample_proj = tmp_path / "sample_project"
     sample_proj.mkdir()
     (sample_proj / "app.py").write_text("def hello():\n    return 'initial'\n")
@@ -756,7 +745,11 @@ def test_e2e_sample_project_shadow_mode_enabled_isolation(tmp_path):
             success_criteria=["file exists: new_service.py"],
         )],
     )
-    planner = LoopInspectionPlanner(plan, sandbox_manager=mock_sandbox)
+    planner = LoopInspectionPlanner(
+        plan,
+        sandbox_manager=mock_sandbox,
+        shadow_manager=ShadowWorkspaceManager(sample_proj),
+    )
     loop = AutonomousCodingLoop(agent=agent, planner=planner)
 
     state = loop.run("execute isolated task")
@@ -793,7 +786,6 @@ def test_e2e_sample_project_failure_and_interruption_cleanup(tmp_path):
     End-to-end test verifying that controller exceptions and interruptions cleanly
     destroy the shadow workspace and leave the host sample project untouched.
     """
-    _require_sandbox_backed_loop()
     sample_proj = tmp_path / "sample_project"
     sample_proj.mkdir()
     (sample_proj / "critical.py").write_text("ORIGINAL_CRITICAL_CODE")
@@ -823,7 +815,7 @@ def test_e2e_sample_project_failure_and_interruption_cleanup(tmp_path):
         goal="will_fail",
         steps=[TaskStep(step_id="1", title="s1", description="d1")],
     )
-    planner = LoopInspectionPlanner(plan)
+    planner = LoopInspectionPlanner(plan, shadow_manager=ShadowWorkspaceManager(sample_proj))
     loop = AutonomousCodingLoop(agent=agent, planner=planner)
 
     with pytest.raises(RuntimeError, match="Simulated LLM network failure mid-step"):
