@@ -92,9 +92,9 @@ jobs:
         run: |
           python -c "
           import platform
-          from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
           from velix_agent.sandbox.manager import SandboxManager
           if platform.system() == 'Darwin':
+              from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
               diagnostics = MacOSSandboxBackend.platform_diagnostics()
               print('macOS platform diagnostics:', diagnostics)
               for field in ('sandbox_exec_executable', 'seatbelt_backend', 'operational_sandbox'):
