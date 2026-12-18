@@ -1,4 +1,5 @@
 import os
+import platform
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,16 @@ def sandbox_manager() -> SandboxManager:
     return SandboxManager()
 
 
+def _require_operational_sandbox(manager: SandboxManager) -> None:
+    if platform.system() != "Darwin":
+        return
+    diagnostics = manager.backend.platform_diagnostics()  # type: ignore[union-attr]
+    if diagnostics.get("operational_sandbox") is False:
+        pytest.skip("macOS Seatbelt is unavailable on this host")
+
+
 def test_host_environment_not_inherited(sandbox_manager: SandboxManager, tmp_path: Path) -> None:
+    _require_operational_sandbox(sandbox_manager)
     os.environ["SUPER_SECRET_HOST_KEY"] = "host_secret_value"
     try:
         # Check if environment is printed
@@ -31,6 +41,7 @@ def test_host_environment_not_inherited(sandbox_manager: SandboxManager, tmp_pat
 
 
 def test_secret_injection_and_redaction(sandbox_manager: SandboxManager, tmp_path: Path) -> None:
+    _require_operational_sandbox(sandbox_manager)
     # Register a secret
     secret_value = "my_custom_injected_secret_123"
 
