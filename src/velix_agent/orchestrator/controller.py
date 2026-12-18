@@ -77,6 +77,7 @@ class OrchestratorController:
         self.executor = executor
         self.runtime_manager = runtime_manager
         self.sandbox_manager = sandbox_manager
+        self.propagate_executor_exceptions = False
         self.max_step_retries = max_step_retries
         self.context = OrchestratorContext(
             plan_id="plan_1", orchestrator_state=OrchestratorState.READY
@@ -271,6 +272,8 @@ class OrchestratorController:
             self.cancel()
             raise
         except Exception as exc:
+            if self.propagate_executor_exceptions:
+                raise
             # Do not copy exception text: provider/tool errors can contain secrets.
             result = StepExecutionResult(
                 step_id=next_step.step_id,

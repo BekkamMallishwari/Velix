@@ -399,6 +399,8 @@ class Agent:
             )
 
         except Exception as e:
+            if self.config is not None and self.config.use_shadow_workspace:
+                raise
             from velix_agent.providers.errors import ProviderError
 
             if isinstance(e, ProviderError):

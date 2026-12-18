@@ -373,6 +373,295 @@ def test_autonomous_coding_loop_shadow_mode_exception_restores_state(tmp_path):
     assert (host_ws / "keep.py").read_text() == "KEEP_HOST_DATA"
 
 
+def _failure_injection_loop(tmp_path, monkeypatch):
+    host_ws = tmp_path / "host"
+    host_ws.mkdir()
+    agent = Agent(
+        Session(),
+        provider=LoopInspectionProvider([]),
+        tool_registry=create_default_tool_registry(host_ws),
+        config=VelixConfig(use_shadow_workspace=True),
+    )
+    agent.cwd = host_ws.resolve()
+    manager = ShadowWorkspaceManager(host_ws)
+    planner = LoopInspectionPlanner(
+        TaskPlan(goal="failure injection", steps=[]), shadow_manager=manager
+    )
+    loop = AutonomousCodingLoop(agent, planner)
+    return loop, agent, planner, manager, host_ws
+
+
+def test_shadow_workspace_context_activation_failure_retains_shadow_when_restoration_is_uncertain(
+    tmp_path,
+):
+    class FailingPlanner(LoopInspectionPlanner):
+        @property
+        def workspace_context(self):
+            return getattr(self, "_context", None)
+
+        @workspace_context.setter
+        def workspace_context(self, value):
+            raise RuntimeError("context activation injected failure")
+
+    host_ws = tmp_path / "host"
+    host_ws.mkdir()
+    manager = ShadowWorkspaceManager(host_ws)
+    agent = Agent(Session(), provider=LoopInspectionProvider([]),
+                  tool_registry=create_default_tool_registry(host_ws),
+                  config=VelixConfig(use_shadow_workspace=True))
+    agent.cwd = host_ws.resolve()
+    loop = AutonomousCodingLoop(agent, FailingPlanner(
+        TaskPlan(goal="activation", steps=[]), shadow_manager=manager
+    ))
+    with pytest.raises(RuntimeError, match="context activation"):
+        loop.run("activate")
+    assert manager.is_active()
+
+
+def test_shadow_workspace_termination_safety_check_failure_preserves_execution_error(
+    tmp_path,
+):
+    loop, _agent, _planner, manager, _host_ws = _failure_injection_loop(tmp_path, None)
+
+    class Controller:
+        @property
+        def cancellation_context(self):
+            raise RuntimeError("termination check injected failure")
+
+    def fail_run(*args, **kwargs):
+        loop._active_controller = Controller()
+        raise ValueError("original execution failure")
+
+    loop._run = fail_run
+    with pytest.raises(ValueError, match="original execution"):
+        loop.run("termination check failure")
+    assert manager.is_active()
+
+
+def test_shadow_workspace_reference_check_failure_preserves_execution_error(
+    tmp_path, monkeypatch
+):
+    loop, _agent, _planner, manager, _host_ws = _failure_injection_loop(tmp_path, monkeypatch)
+
+    def fail_retain_check(*args, **kwargs):
+        raise RuntimeError("reference check injected failure")
+
+    monkeypatch.setattr(loop, "_retains_shadow_workspace", fail_retain_check)
+    loop._run = lambda *args, **kwargs: (_ for _ in ()).throw(
+        ValueError("original execution failure")
+    )
+    with pytest.raises(ValueError, match="original execution"):
+        loop.run("reference check failure")
+    assert manager.is_active()
+
+
+def test_shadow_workspace_tool_registry_creation_failure_after_cwd_change(tmp_path, monkeypatch):
+    loop, agent, _planner, _manager, _host_ws = _failure_injection_loop(
+        tmp_path, monkeypatch
+    )
+    original_cwd = agent.cwd
+    def fail_registry(*args, **kwargs):
+        raise RuntimeError("registry creation injected failure")
+    monkeypatch.setattr("velix_agent.tools.registry.create_default_tool_registry", fail_registry)
+    with pytest.raises(RuntimeError, match="registry creation"):
+        loop.run("create registry")
+    assert agent.cwd == original_cwd
+
+
+@pytest.mark.parametrize("attribute", ["cwd", "tool_registry"])
+def test_shadow_workspace_restoration_operation_failure_is_secondary(
+    tmp_path, monkeypatch, attribute
+):
+    loop, agent, _planner, _manager, _host_ws = _failure_injection_loop(tmp_path, monkeypatch)
+    original_run = loop._run
+    def fail_run(*args, **kwargs):
+        raise ValueError("original execution failure")
+    loop._run = fail_run
+    original_setattr = agent.__class__.__setattr__
+    original_value = getattr(agent, attribute)
+    failed = False
+    def failing_setattr(instance, name, value):
+        nonlocal failed
+        if name == attribute and not failed and value is original_value:
+            failed = True
+            raise OSError("restoration injected failure")
+        original_setattr(instance, name, value)
+    monkeypatch.setattr(agent.__class__, "__setattr__", failing_setattr)
+    with pytest.raises(ValueError, match="original execution"):
+        loop.run("fail")
+    assert failed
+    loop._run = original_run
+
+
+def test_shadow_workspace_planner_context_restoration_failure_preserves_execution_error(
+    tmp_path, monkeypatch
+):
+    loop, _agent, planner, _manager, _host_ws = _failure_injection_loop(tmp_path, monkeypatch)
+    def fail_run(*args, **kwargs):
+        raise ValueError("original execution failure")
+    loop._run = fail_run
+    original_setattr = planner.__class__.__setattr__
+    def failing_setattr(instance, name, value):
+        if name == "workspace_context" and value is None:
+            raise OSError("context restoration injected failure")
+        original_setattr(instance, name, value)
+    monkeypatch.setattr(planner.__class__, "__setattr__", failing_setattr)
+    with pytest.raises(ValueError, match="original execution"):
+        loop.run("fail")
+
+
+def test_shadow_workspace_controller_context_restoration_failure_retains_shadow(
+    tmp_path, monkeypatch
+):
+    loop, _agent, _planner, manager, _host_ws = _failure_injection_loop(tmp_path, monkeypatch)
+
+    class Controller:
+        def __init__(self):
+            self.workspace_context = None
+            self.test_runner = None
+            self.cancellation_context = type(
+                "CancellationContext", (),
+                {"termination_confirmed": True, "has_active_execution": False},
+            )()
+
+    controller = Controller()
+
+    def fail_run(*args, **kwargs):
+        controller.workspace_context = loop.planner.workspace_context
+        loop._active_controller = controller
+        raise ValueError("original execution failure")
+
+    loop._run = fail_run
+    original_setattr = Controller.__setattr__
+
+    def failing_setattr(instance, name, value):
+        if name == "workspace_context" and value is None:
+            raise OSError("controller context cleanup injected failure")
+        original_setattr(instance, name, value)
+
+    monkeypatch.setattr(Controller, "__setattr__", failing_setattr)
+    with pytest.raises(ValueError, match="original execution"):
+        loop.run("controller cleanup failure")
+
+    assert manager.is_active()
+    assert controller.workspace_context is not None
+
+
+def test_shadow_workspace_test_runner_cleanup_failure_retains_shadow(tmp_path, monkeypatch):
+    loop, _agent, _planner, manager, _host_ws = _failure_injection_loop(tmp_path, monkeypatch)
+
+    class TestRunner:
+        workspace_root = None
+
+    class Controller:
+        workspace_context = None
+        test_runner = None
+        cancellation_context = type(
+            "CancellationContext", (),
+            {"termination_confirmed": True, "has_active_execution": False},
+        )()
+
+    controller = Controller()
+    runner = TestRunner()
+
+    def fail_run(*args, **kwargs):
+        runner.workspace_root = loop.planner.workspace_context.active_root
+        controller.workspace_context = loop.planner.workspace_context
+        controller.test_runner = runner
+        loop._active_controller = controller
+        raise ValueError("original execution failure")
+
+    loop._run = fail_run
+    original_setattr = Controller.__setattr__
+
+    def failing_setattr(instance, name, value):
+        if name == "test_runner" and value is None:
+            raise OSError("test runner cleanup injected failure")
+        original_setattr(instance, name, value)
+
+    monkeypatch.setattr(Controller, "__setattr__", failing_setattr)
+    with pytest.raises(ValueError, match="original execution"):
+        loop.run("test runner cleanup failure")
+
+    assert manager.is_active()
+    assert controller.test_runner is runner
+
+
+@pytest.mark.parametrize("attribute", ["workspace_context", "cwd", "tool_registry"])
+def test_shadow_workspace_partial_mutation_assignment_failure_restores_or_retains_safely(
+    tmp_path, monkeypatch, attribute
+):
+    loop, agent, planner, manager, _host_ws = _failure_injection_loop(tmp_path, monkeypatch)
+    original_run = loop._run
+    loop._run = lambda *args, **kwargs: None
+    target = planner if attribute == "workspace_context" else agent
+    original_value = getattr(target, attribute, None)
+    original_setattr = target.__class__.__setattr__
+    mutated = False
+
+    def partially_mutating_setattr(instance, name, value):
+        nonlocal mutated
+        if name == attribute and value is not original_value and not mutated:
+            mutated = True
+            original_setattr(instance, name, value)
+            raise OSError("partial assignment injected failure")
+        original_setattr(instance, name, value)
+
+    monkeypatch.setattr(target.__class__, "__setattr__", partially_mutating_setattr)
+    with pytest.raises(OSError, match="partial assignment"):
+        loop.run("partial assignment failure")
+
+    assert mutated
+    assert not manager.is_active()
+    assert getattr(target, attribute, None) is original_value
+    loop._run = original_run
+
+
+def test_shadow_workspace_discard_failure_during_setup_failure_does_not_mask_setup(
+    tmp_path, monkeypatch
+):
+    loop, _agent, _planner, manager, _host_ws = _failure_injection_loop(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        manager, "discard", lambda: (_ for _ in ()).throw(OSError("discard failure"))
+    )
+    def fail_run(*args, **kwargs):
+        raise ValueError("setup failure")
+    loop._run = fail_run
+    with pytest.raises(ValueError, match="setup failure"):
+        loop.run("fail setup")
+
+
+def test_shadow_workspace_original_exception_with_cleanup_failure_preserves_original(
+    tmp_path, monkeypatch
+):
+    loop, _agent, _planner, manager, _host_ws = _failure_injection_loop(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        manager, "discard", lambda: (_ for _ in ()).throw(OSError("cleanup failure"))
+    )
+    loop._run = lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("original exception"))
+    with pytest.raises(ValueError, match="original exception"):
+        loop.run("fail")
+
+
+def test_shadow_workspace_recovery_required_retains_shadow_workspace(tmp_path, monkeypatch):
+    loop, agent, _planner, _manager, _host_ws = _failure_injection_loop(tmp_path, monkeypatch)
+    class ActiveCancellation:
+        has_active_execution = True
+        termination_confirmed = False
+    class ActiveController:
+        cancellation_context = ActiveCancellation()
+    def fail_run(*args, **kwargs):
+        loop._active_controller = ActiveController()
+        loop._recovery_required = True
+        raise RuntimeError("execution interrupted")
+    loop._run = fail_run
+    with pytest.raises(RuntimeError, match="execution interrupted"):
+        loop.run("interrupt")
+    assert loop.recovery_required
+    assert agent.cwd.exists()
+    assert agent.cwd != _host_ws.resolve()
+
+
 def test_autonomous_coding_loop_default_non_shadow_mode_unchanged(tmp_path):
     """
     Prove that default non-shadow execution path is preserved:
