@@ -26,6 +26,7 @@ name: Sandbox CI
     branches:
       - main
       - feat/tool-layer
+      - feat/stage3-workspace-aware-execution
   pull_request:
     branches:
       - main
@@ -78,11 +79,26 @@ jobs:
         run: |
           which sandbox-exec || (echo "ERROR: sandbox-exec not found on macOS runner" && exit 1)
 
+      - name: Verify Seatbelt is operational (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          echo "macOS runner:"
+          sw_vers
+          echo "Seatbelt probe: sandbox-exec -p '(version 1) (allow default)' /usr/bin/true"
+          sandbox-exec -p '(version 1) (allow default)' /usr/bin/true
+
       # Capability summary logged on all platforms for auditability
       - name: Print sandbox capabilities
         run: |
           python -c "
+          import platform
+          from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
           from velix_agent.sandbox.manager import SandboxManager
+          if platform.system() == 'Darwin':
+              diagnostics = MacOSSandboxBackend.platform_diagnostics()
+              print('macOS platform diagnostics:', diagnostics)
+              for field in ('sandbox_exec_executable', 'seatbelt_backend', 'operational_sandbox'):
+                  assert diagnostics[field] is True, f'{field} must be True, got {diagnostics[field]!r}'
           caps = SandboxManager().get_capabilities()
           print('filesystem_isolation :', caps.filesystem_isolation)
           print('network_isolation    :', caps.network_isolation)
