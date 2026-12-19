@@ -73,7 +73,15 @@ class MacOSSandboxBackend(SandboxBackend):
 
     @classmethod
     def get_capabilities(cls) -> SandboxCapabilities:
-        filesystem, network = cls._verified_isolation()
+        # Do not allow a cached or mocked generated-profile result to claim
+        # isolation when Seatbelt cannot currently execute even its harmless
+        # operational probe.  Capability discovery must fail closed.
+        if not cls._operationally_verified():
+            with cls._verification_lock:
+                cls._verification_cache = None
+            filesystem, network = False, False
+        else:
+            filesystem, network = cls._verified_isolation(check_basic=False)
         return SandboxCapabilities(
             filesystem_isolation="SUPPORTED" if filesystem else "NOT_AVAILABLE",
             network_isolation="SUPPORTED" if network else "NOT_AVAILABLE",

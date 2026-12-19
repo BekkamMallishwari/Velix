@@ -39,7 +39,7 @@ def test_operational_probe_controls_seatbelt_capabilities(
     monkeypatch.setattr(
         MacOSSandboxBackend,
         "_verified_isolation",
-        classmethod(lambda cls: (expected, expected)),
+        classmethod(lambda cls, check_basic=True: (expected, expected)),
     )
 
     capabilities = MacOSSandboxBackend.get_capabilities()
@@ -54,20 +54,76 @@ def test_operational_probe_failure_from_execution_error_is_fail_closed(
 ) -> None:
     monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(macos.shutil, "which", lambda _: "/usr/bin/sandbox-exec")
-    monkeypatch.setattr(
-        MacOSSandboxBackend,
-        "_operationally_verified",
-        classmethod(lambda cls: True),
-    )
+    run = Mock(side_effect=OSError("operation unavailable"))
     monkeypatch.setattr(
         macos.subprocess,
         "run",
-        Mock(side_effect=OSError("operation unavailable")),
+        run,
+    )
+    # Model a successful cached/generated verification result. The current
+    # operational probe must still veto it when Seatbelt execution fails.
+    monkeypatch.setattr(
+        MacOSSandboxBackend,
+        "_verified_isolation",
+        classmethod(lambda cls: (True, True)),
     )
 
     capabilities = MacOSSandboxBackend.get_capabilities()
     assert capabilities.filesystem_isolation == "NOT_AVAILABLE"
     assert capabilities.network_isolation == "NOT_AVAILABLE"
+    run.assert_called_once()
+
+
+def test_successful_operational_probe_is_not_repeated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(macos.shutil, "which", lambda _: "/usr/bin/sandbox-exec")
+    run = Mock(return_value=Mock(returncode=0))
+    monkeypatch.setattr(macos.subprocess, "run", run)
+    verified_calls: list[bool] = []
+
+    def verify(cls, *, check_basic: bool = True) -> tuple[bool, bool]:
+        verified_calls.append(check_basic)
+        return True, False
+
+    monkeypatch.setattr(MacOSSandboxBackend, "_verified_isolation", classmethod(verify))
+
+    capabilities = MacOSSandboxBackend.get_capabilities()
+
+    assert capabilities.filesystem_isolation == "SUPPORTED"
+    assert capabilities.network_isolation == "NOT_AVAILABLE"
+    assert run.call_count == 1
+    assert verified_calls == [False]
+
+
+def test_operational_failure_invalidates_stale_verification_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe_calls = 0
+
+    def failed_probe(cls) -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        return False
+
+    monkeypatch.setattr(
+        MacOSSandboxBackend,
+        "_operationally_verified",
+        classmethod(failed_probe),
+    )
+    monkeypatch.setattr(
+        MacOSSandboxBackend,
+        "_verification_cache",
+        ("stale-success", (True, True)),
+    )
+
+    capabilities = MacOSSandboxBackend.get_capabilities()
+
+    assert capabilities.filesystem_isolation == "NOT_AVAILABLE"
+    assert capabilities.network_isolation == "NOT_AVAILABLE"
+    assert MacOSSandboxBackend._verification_cache is None
+    assert probe_calls == 1
 
 
 def test_strict_mode_rejects_unavailable_seatbelt_isolation(
