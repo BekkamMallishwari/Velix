@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from velix_agent.capabilities import CapabilityStatus
+
 if TYPE_CHECKING:
     from velix_agent.sandbox.policy import SandboxCapabilities
 
@@ -59,18 +61,18 @@ class SandboxManager:
 
         if self.backend is None:
             return SandboxCapabilities(
-                filesystem_isolation="NOT_AVAILABLE",
-                network_isolation="NOT_AVAILABLE",
-                cpu_limit="NOT_AVAILABLE",
-                memory_limit="NOT_AVAILABLE",
-                process_limit="NOT_AVAILABLE",
-                timeout="NOT_AVAILABLE",
-                output_limit="NOT_AVAILABLE",
-                secret_filtering="NOT_AVAILABLE",
-                disk_limit="NOT_AVAILABLE",
-                runtime_isolation="NOT_AVAILABLE",
-                observability="NOT_AVAILABLE",
-                security_hardening="NOT_AVAILABLE",
+                filesystem_isolation=CapabilityStatus.NOT_AVAILABLE,
+                network_isolation=CapabilityStatus.NOT_AVAILABLE,
+                cpu_limit=CapabilityStatus.NOT_AVAILABLE,
+                memory_limit=CapabilityStatus.NOT_AVAILABLE,
+                process_limit=CapabilityStatus.NOT_AVAILABLE,
+                timeout=CapabilityStatus.NOT_AVAILABLE,
+                output_limit=CapabilityStatus.NOT_AVAILABLE,
+                secret_filtering=CapabilityStatus.NOT_AVAILABLE,
+                disk_limit=CapabilityStatus.NOT_AVAILABLE,
+                runtime_isolation=CapabilityStatus.NOT_AVAILABLE,
+                observability=CapabilityStatus.NOT_AVAILABLE,
+                security_hardening=CapabilityStatus.NOT_AVAILABLE,
             )
         return self.backend.get_capabilities()
 

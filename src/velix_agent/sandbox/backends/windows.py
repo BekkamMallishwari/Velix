@@ -8,6 +8,7 @@ import time
 import typing
 from ctypes import wintypes
 
+from velix_agent.capabilities import CapabilityStatus
 from velix_agent.core.logging import get_logger
 from velix_agent.sandbox.backends.base import SandboxBackend
 from velix_agent.sandbox.policy import SandboxCapabilities, SandboxPolicy
@@ -119,18 +120,19 @@ class WindowsSandboxBackend(SandboxBackend):
     @classmethod
     def get_capabilities(cls) -> SandboxCapabilities:
         return SandboxCapabilities(
-            filesystem_isolation="UNSUPPORTED",  # Requires AppContainer
-            network_isolation="UNSUPPORTED",  # Requires AppContainer
-            cpu_limit="UNSUPPORTED",  # CPU rate control is complex, relying on timeout
-            memory_limit="SUPPORTED",
-            process_limit="SUPPORTED",
-            timeout="SUPPORTED",
-            output_limit="SUPPORTED",
-            secret_filtering="SUPPORTED",
-            disk_limit="UNSUPPORTED",
-            runtime_isolation="UNSUPPORTED",
-            observability="UNSUPPORTED",
-            security_hardening="UNSUPPORTED",
+            filesystem_isolation=CapabilityStatus.UNSUPPORTED,  # Requires AppContainer
+            network_isolation=CapabilityStatus.UNSUPPORTED,  # Requires AppContainer
+            # CPU rate control is complex, relying on timeout.
+            cpu_limit=CapabilityStatus.UNSUPPORTED,
+            memory_limit=CapabilityStatus.SUPPORTED,
+            process_limit=CapabilityStatus.SUPPORTED,
+            timeout=CapabilityStatus.SUPPORTED,
+            output_limit=CapabilityStatus.SUPPORTED,
+            secret_filtering=CapabilityStatus.SUPPORTED,
+            disk_limit=CapabilityStatus.UNSUPPORTED,
+            runtime_isolation=CapabilityStatus.UNSUPPORTED,
+            observability=CapabilityStatus.UNSUPPORTED,
+            security_hardening=CapabilityStatus.UNSUPPORTED,
         )
 
     def _setup_appcontainer(self) -> None:

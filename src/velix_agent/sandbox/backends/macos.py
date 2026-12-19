@@ -15,6 +15,7 @@ import typing
 import uuid
 from pathlib import Path
 
+from velix_agent.capabilities import CapabilityStatus
 from velix_agent.core.logging import get_logger
 from velix_agent.sandbox.backends.base import SandboxBackend
 from velix_agent.sandbox.policy import SandboxCapabilities, SandboxPolicy
@@ -83,18 +84,26 @@ class MacOSSandboxBackend(SandboxBackend):
         else:
             filesystem, network = cls._verified_isolation(check_basic=False)
         return SandboxCapabilities(
-            filesystem_isolation="SUPPORTED" if filesystem else "NOT_AVAILABLE",
-            network_isolation="SUPPORTED" if network else "NOT_AVAILABLE",
-            cpu_limit="SUPPORTED",
-            memory_limit="UNSUPPORTED",
-            process_limit="UNSUPPORTED",
-            timeout="SUPPORTED",
-            output_limit="SUPPORTED",
-            secret_filtering="SUPPORTED",
-            disk_limit="UNSUPPORTED",
-            runtime_isolation="UNSUPPORTED",
-            observability="UNSUPPORTED",
-            security_hardening="UNSUPPORTED",
+            filesystem_isolation=(
+                CapabilityStatus.SUPPORTED
+                if filesystem
+                else CapabilityStatus.NOT_AVAILABLE
+            ),
+            network_isolation=(
+                CapabilityStatus.SUPPORTED
+                if network
+                else CapabilityStatus.NOT_AVAILABLE
+            ),
+            cpu_limit=CapabilityStatus.SUPPORTED,
+            memory_limit=CapabilityStatus.UNSUPPORTED,
+            process_limit=CapabilityStatus.UNSUPPORTED,
+            timeout=CapabilityStatus.SUPPORTED,
+            output_limit=CapabilityStatus.SUPPORTED,
+            secret_filtering=CapabilityStatus.SUPPORTED,
+            disk_limit=CapabilityStatus.UNSUPPORTED,
+            runtime_isolation=CapabilityStatus.UNSUPPORTED,
+            observability=CapabilityStatus.UNSUPPORTED,
+            security_hardening=CapabilityStatus.UNSUPPORTED,
         )
 
     @classmethod
