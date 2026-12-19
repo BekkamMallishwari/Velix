@@ -399,6 +399,8 @@ class Agent:
             )
 
         except Exception as e:
+            # Autonomous shadow execution must let unexpected provider failures
+            # reach its lifecycle owner so cleanup and failure reporting can run.
             if self.config is not None and self.config.use_shadow_workspace:
                 raise
             from velix_agent.providers.errors import ProviderError

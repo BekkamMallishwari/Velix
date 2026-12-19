@@ -150,6 +150,42 @@ def test_generated_profile_verification_caches_failures_and_serializes_queries(m
     assert calls == 1
 
 
+def test_operational_failure_invalidates_cached_generated_profile_success(monkeypatch) -> None:
+    monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(macos.shutil, "which", lambda _: "/usr/bin/sandbox-exec")
+    operational = True
+    generated_profile_calls = 0
+
+    def verify(cls):
+        nonlocal generated_profile_calls
+        generated_profile_calls += 1
+        return True, True
+
+    monkeypatch.setattr(
+        MacOSSandboxBackend,
+        "_operationally_verified",
+        classmethod(lambda cls: operational),
+    )
+    monkeypatch.setattr(
+        MacOSSandboxBackend,
+        "_verification_cache_key",
+        classmethod(lambda cls: "operational-invalidation-test"),
+    )
+    monkeypatch.setattr(MacOSSandboxBackend, "_verify_generated_profile", classmethod(verify))
+    MacOSSandboxBackend._reset_verification_cache_for_tests()
+
+    assert MacOSSandboxBackend._verified_isolation() == (True, True)
+    assert generated_profile_calls == 1
+
+    operational = False
+    assert MacOSSandboxBackend._verified_isolation() == (False, False)
+    assert MacOSSandboxBackend._verification_cache is None
+
+    operational = True
+    assert MacOSSandboxBackend._verified_isolation() == (True, True)
+    assert generated_profile_calls == 2
+
+
 def test_generated_probe_contract_is_fixed_and_non_forking() -> None:
     source = inspect.getsource(MacOSSandboxBackend._verify_generated_profile)
     tree = ast.parse(textwrap.dedent(source))

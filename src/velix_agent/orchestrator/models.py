@@ -18,6 +18,8 @@ class OrchestratorState(StrEnum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
+    CANCELLING = "CANCELLING"
+    CANCELLATION_FAILED = "CANCELLATION_FAILED"
 
 
 @dataclass

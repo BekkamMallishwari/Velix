@@ -113,12 +113,16 @@ class MacOSSandboxBackend(SandboxBackend):
     def _verified_isolation(cls, check_basic: bool = True) -> tuple[bool, bool]:
         if platform.system() != "Darwin" or shutil.which("sandbox-exec") is None:
             return False, False
+        # Re-run the operational probe before consulting the generated-profile
+        # cache.  A cached success must not survive a current execution failure.
+        if check_basic and not cls._operationally_verified():
+            with cls._verification_lock:
+                cls._verification_cache = None
+            return False, False
         key = cls._verification_cache_key()
         with cls._verification_lock:
             if cls._verification_cache is not None and cls._verification_cache[0] == key:
                 return cls._verification_cache[1]
-            if check_basic and not cls._operationally_verified():
-                return False, False
             result = cls._verify_generated_profile()
             cls._verification_cache = (key, result)
             return result
