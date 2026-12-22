@@ -356,11 +356,104 @@ def test_appcontainer_identity_verification_rejects_sid_mismatch(
 ) -> None:
     _force_windows(monkeypatch)
     monkeypatch.setattr(windows_backend, "OpenProcessToken", lambda *args: True)
-    monkeypatch.setattr(windows_backend, "GetTokenInformation", lambda *args: True)
+    calls: list[tuple[object, ...]] = []
+
+    def get_token_information(*args: object) -> bool:
+        calls.append(args)
+        if args[1] == windows_backend.TokenIsAppContainer:
+            ctypes.cast(args[2], ctypes.POINTER(ctypes.c_uint32)).contents.value = 1
+            ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_uint32)).contents.value = 4
+            return True
+        if args[2] is None:
+            ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_uint32)).contents.value = 8
+            monkeypatch.setattr(
+                windows_backend.ctypes, "get_last_error", lambda: 122, raising=False
+            )
+            return False
+        ctypes.cast(
+            args[2], ctypes.POINTER(windows_backend.TOKEN_APPCONTAINER_INFORMATION)
+        ).contents.TokenAppContainer = 3
+        ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_uint32)).contents.value = 8
+        return True
+
+    monkeypatch.setattr(windows_backend, "GetTokenInformation", get_token_information)
     monkeypatch.setattr(windows_backend, "EqualSid", lambda *args: False)
     monkeypatch.setattr(windows_backend, "CloseHandle", lambda *args: True)
-    with pytest.raises(AssertionError):
-        assert WindowsSandboxBackend.verify_appcontainer_identity(1, ctypes.c_void_p(2))
+    assert not WindowsSandboxBackend.verify_appcontainer_identity(1, ctypes.c_void_p(2))
+    assert [call[1] for call in calls] == [
+        windows_backend.TokenIsAppContainer,
+        windows_backend.TokenAppContainerSid,
+        windows_backend.TokenAppContainerSid,
+    ]
+    assert calls[2][3] == 8
+
+
+@pytest.mark.parametrize("failure_call", [2, 3])
+def test_appcontainer_identity_verification_fails_on_token_api_error(
+    monkeypatch: pytest.MonkeyPatch, failure_call: int
+) -> None:
+    _force_windows(monkeypatch)
+    monkeypatch.setattr(windows_backend, "OpenProcessToken", lambda *args: True)
+    monkeypatch.setattr(windows_backend, "CloseHandle", lambda *args: True)
+    monkeypatch.setattr(
+        windows_backend.ctypes, "get_last_error", lambda: 5, raising=False
+    )
+    calls = 0
+
+    def get_token_information(*args: object) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            ctypes.cast(args[2], ctypes.POINTER(ctypes.c_uint32)).contents.value = 1
+            return True
+        if calls == failure_call:
+            monkeypatch.setattr(
+                windows_backend.ctypes, "get_last_error", lambda: 5, raising=False
+            )
+            return False
+        ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_uint32)).contents.value = 8
+        monkeypatch.setattr(
+            windows_backend.ctypes, "get_last_error", lambda: 122, raising=False
+        )
+        return False
+
+    monkeypatch.setattr(windows_backend, "GetTokenInformation", get_token_information)
+    with pytest.raises(SandboxError, match="GetTokenInformation"):
+        WindowsSandboxBackend.verify_appcontainer_identity(1, ctypes.c_void_p(2))
+
+
+def test_appcontainer_identity_verification_rejects_short_token_information(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force_windows(monkeypatch)
+    monkeypatch.setattr(windows_backend, "OpenProcessToken", lambda *args: True)
+    close_handle = MagicMock(return_value=True)
+    monkeypatch.setattr(windows_backend, "CloseHandle", close_handle)
+    equal_sid = MagicMock()
+    monkeypatch.setattr(windows_backend, "EqualSid", equal_sid)
+    calls = 0
+
+    def get_token_information(*args: object) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            ctypes.cast(args[2], ctypes.POINTER(ctypes.c_uint32)).contents.value = 1
+            ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_uint32)).contents.value = 4
+            return True
+        if calls == 2:
+            ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_uint32)).contents.value = 8
+            monkeypatch.setattr(
+                windows_backend.ctypes, "get_last_error", lambda: 122, raising=False
+            )
+            return False
+        ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_uint32)).contents.value = 1
+        return True
+
+    monkeypatch.setattr(windows_backend, "GetTokenInformation", get_token_information)
+    with pytest.raises(SandboxError, match="short buffer"):
+        WindowsSandboxBackend.verify_appcontainer_identity(1, ctypes.c_void_p(2))
+    close_handle.assert_called_once()
+    equal_sid.assert_not_called()
 
 
 def test_appcontainer_cleanup_preserves_process_when_wait_fails(

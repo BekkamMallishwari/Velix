@@ -487,17 +487,41 @@ class WindowsSandboxBackend(SandboxBackend):
                 ctypes.sizeof(is_appcontainer), ctypes.byref(returned)
             ):
                 raise _win32_error("GetTokenInformation(TokenIsAppContainer)")
-            appcontainer_info = TOKEN_APPCONTAINER_INFORMATION()
+            # TokenAppContainerSid uses the normal GetTokenInformation two-call
+            # contract.  The returned structure contains a pointer to a SID;
+            # the buffer itself must still be kept alive through EqualSid.
+            required_size = wintypes.DWORD()
+            if GetTokenInformation(
+                token, TokenAppContainerSid, None, 0, ctypes.byref(required_size)
+            ):
+                raise SandboxError(
+                    "GetTokenInformation(TokenAppContainerSid) unexpectedly succeeded "
+                    "without an output buffer"
+                )
+            if _last_error() != ERROR_INSUFFICIENT_BUFFER or not required_size.value:
+                raise _win32_error("GetTokenInformation(TokenAppContainerSid) size query")
+
+            # ctypes allocates this storage with native allocator alignment;
+            # casting it to the documented structure keeps the pointer field
+            # correctly typed while retaining the buffer's lifetime locally.
+            appcontainer_buffer = ctypes.create_string_buffer(required_size.value)
+            appcontainer_info = ctypes.cast(
+                appcontainer_buffer, ctypes.POINTER(TOKEN_APPCONTAINER_INFORMATION)
+            )
             if not GetTokenInformation(
-                token, TokenAppContainerSid, ctypes.byref(appcontainer_info),
-                ctypes.sizeof(appcontainer_info), ctypes.byref(returned)
+                token, TokenAppContainerSid, appcontainer_buffer,
+                required_size.value, ctypes.byref(returned)
             ):
                 raise _win32_error("GetTokenInformation(TokenAppContainerSid)")
+            if returned.value < ctypes.sizeof(TOKEN_APPCONTAINER_INFORMATION):
+                raise SandboxError(
+                    "GetTokenInformation(TokenAppContainerSid) returned a short buffer"
+                )
             return bool(is_appcontainer.value) and bool(
-                appcontainer_info.TokenAppContainer
+                appcontainer_info.contents.TokenAppContainer
             ) and bool(
                 EqualSid(
-                    appcontainer_info.TokenAppContainer,
+                    appcontainer_info.contents.TokenAppContainer,
                     expected_sid,
                 )
             )
