@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from velix_agent.core.config import VelixConfig
 
+from velix_agent.core.cancellation import CancellationContext
 from velix_agent.core.logging import get_logger
 from velix_agent.core.message import Message
 from velix_agent.core.response import AgentResponse
@@ -164,7 +165,12 @@ class Agent:
         except Exception as e:
             logger.warning("Failed to inject passive memory: %s", e)
 
-    def execute_turn(self, new_messages: list[Message], budget: Any = None) -> AgentResponse | None:
+    def execute_turn(
+        self,
+        new_messages: list[Message],
+        budget: Any = None,
+        cancellation: CancellationContext | None = None,
+    ) -> AgentResponse | None:
         """Execute one turn (LLM generation + tool execution).
 
         Returns AgentResponse if final, else None.
@@ -173,6 +179,10 @@ class Agent:
 
         if not self._provider:
             return None
+        if cancellation is not None and cancellation.is_cancelled():
+            return AgentResponse(
+                text="Execution cancelled.", status="error", error="Execution cancelled."
+            )
 
         available_tools = self.tool_registry.list_tools()
         current_context = self.session.context.get_messages() + new_messages
@@ -281,7 +291,10 @@ class Agent:
                 continue
 
             try:
-                res = tool.execute(**tc.args)
+                tool_args = dict(tc.args)
+                if tc.tool_name == "run_command" and cancellation is not None:
+                    tool_args["cancellation"] = cancellation
+                res = tool.execute(**tool_args)
                 duration = time.perf_counter() - start_time
                 res = _truncate_tool_result(res, self.config.max_tool_output_size)
 

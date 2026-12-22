@@ -5,6 +5,7 @@ from typing import Any
 from velix_agent.analysis.models import AnalysisResult, ResultClassification
 from velix_agent.analysis.result_analyzer import ResultAnalyzer
 from velix_agent.core.agent import Agent
+from velix_agent.core.cancellation import CancellationContext
 from velix_agent.core.message import Message, TextPart, ToolResultPart
 from velix_agent.orchestrator.models import StepExecutionResult
 from velix_agent.planning.models import TaskStep
@@ -18,8 +19,9 @@ class CodingAgent:
     so the Orchestrator can handle retry logic.
     """
 
-    def __init__(self, agent: Agent) -> None:
+    def __init__(self, agent: Agent, cancellation: CancellationContext | None = None) -> None:
         self.agent = agent
+        self.cancellation = cancellation
 
     def execute_step(self, step: TaskStep, budget: Any = None) -> StepExecutionResult:
         """Execute one logical TaskStep. Returns a StepExecutionResult for the Orchestrator."""
@@ -40,7 +42,12 @@ class CodingAgent:
         tool_call_count = 0
 
         for _ in range(MAX_STEPS):
-            res = self.agent.execute_turn(new_messages, budget=budget)
+            if self.cancellation is None:
+                res = self.agent.execute_turn(new_messages, budget=budget)
+            else:
+                res = self.agent.execute_turn(
+                    new_messages, budget=budget, cancellation=self.cancellation
+                )
 
             if res is not None:
                 # LLM gave a final answer or hit an error

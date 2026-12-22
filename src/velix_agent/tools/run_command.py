@@ -1,10 +1,11 @@
 """Tool for securely executing shell commands within the sandbox."""
 
+import inspect
 from pathlib import Path
 from typing import Any
 
 from velix_agent.sandbox.manager import SandboxManager
-from velix_agent.sandbox.result import SandboxError
+from velix_agent.sandbox.result import SandboxError, SandboxExecutionError
 from velix_agent.tools.base import Tool, ToolResult
 
 
@@ -59,7 +60,19 @@ class RunCommandTool(Tool):
 
         try:
             # We strictly pass the command to the sandbox manager
-            result = self.sandbox.execute(command=command, workspace_root=self.workspace_root)
+            cancellation = kwargs.get("cancellation")
+            if cancellation is None:
+                result = self.sandbox.execute(
+                    command=command, workspace_root=self.workspace_root
+                )
+            else:
+                call_kwargs: dict[str, Any] = {
+                    "command": command,
+                    "workspace_root": self.workspace_root,
+                }
+                if "cancellation" in inspect.signature(self.sandbox.execute).parameters:
+                    call_kwargs["cancellation"] = cancellation
+                result = self.sandbox.execute(**call_kwargs)
 
             if result.exit_code == -1 and "timed out" in result.stderr.lower():
                 return ToolResult(
@@ -73,6 +86,20 @@ class RunCommandTool(Tool):
                     }
                 )
 
+            if result.lifecycle_cleanup_failed:
+                return ToolResult(
+                    status="error",
+                    error="Sandbox execution completed but lifecycle cleanup failed.",
+                    data={
+                        "command": result.command,
+                        "exit_code": result.exit_code,
+                        "stdout": result.stdout,
+                        "stderr": result.stderr,
+                        "diagnostics": dict(result.diagnostics),
+                        "lifecycle_cleanup_failed": True,
+                    },
+                )
+
             return ToolResult(
                 status="success",
                 data={
@@ -81,9 +108,44 @@ class RunCommandTool(Tool):
                     "stdout": result.stdout,
                     "stderr": result.stderr,
                     "success": result.exit_code == 0,
+                    "diagnostics": dict(result.diagnostics),
+                    "lifecycle_cleanup_failed": result.lifecycle_cleanup_failed,
+                },
+            )
+        except SandboxExecutionError as e:
+            return ToolResult(
+                status="error",
+                error="Sandbox execution failed; lifecycle cleanup was incomplete.",
+                data={
+                    "failure_category": "sandbox_execution_and_cleanup",
+                    "original_exception_type": type(e.original_exception).__name__,
+                    "original_exception_message": str(e.original_exception),
+                    "cleanup_diagnostics": dict(e.cleanup_diagnostics),
+                    "execution_id": e.execution_id,
+                    "combined_failure": True,
+                    "lifecycle_cleanup_failed": True,
+                },
+                metadata={
+                    "original_exception": e.original_exception,
+                    "original_exception_message": str(e.original_exception),
+                    "cleanup_diagnostics": dict(e.cleanup_diagnostics),
+                    "command": list(command),
                 },
             )
         except SandboxError as e:
-            return ToolResult(status="error", error=f"Sandbox rejected execution: {e!s}")
+            # Keep a structured result for callers that inspect tool output, while
+            # retaining the error status so orchestration cannot treat rejection as
+            # successful execution.
+            return ToolResult(
+                status="error",
+                error=f"Sandbox rejected execution: {e!s}",
+                data={
+                    "command": command,
+                    "exit_code": None,
+                    "stdout": "",
+                    "stderr": str(e),
+                    "success": False,
+                },
+            )
         except Exception as e:
             return ToolResult(status="error", error=f"Unexpected error executing command: {e!s}")

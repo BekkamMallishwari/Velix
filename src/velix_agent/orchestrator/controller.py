@@ -1,9 +1,10 @@
 """Orchestrator controller layer."""
 
-from threading import Event, Lock, RLock
+from threading import Lock, RLock
 from typing import Any, ClassVar, Protocol
 
 from velix_agent.analysis.models import AnalysisResult, ResultClassification
+from velix_agent.core.cancellation import CancellationContext
 from velix_agent.orchestrator.models import (
     OrchestratorContext,
     OrchestratorState,
@@ -26,6 +27,7 @@ class StepExecutor(Protocol):
 
 
 class OrchestratorController:
+    CANCELLATION_GRACE_SECONDS = 2.0
     _LEGAL_TRANSITIONS: ClassVar[dict[OrchestratorState, set[OrchestratorState]]] = {
         OrchestratorState.IDLE: {
             OrchestratorState.PLANNING, OrchestratorState.READY, OrchestratorState.CANCELLED
@@ -41,7 +43,11 @@ class OrchestratorController:
             OrchestratorState.CANCELLED,
         },
         OrchestratorState.EXECUTING: {
-            OrchestratorState.ANALYZING, OrchestratorState.FAILED, OrchestratorState.CANCELLED
+            OrchestratorState.ANALYZING,
+            OrchestratorState.FAILED,
+            OrchestratorState.CANCELLED,
+            OrchestratorState.CANCELLING,
+            OrchestratorState.CANCELLATION_FAILED,
         },
         OrchestratorState.ANALYZING: {
             OrchestratorState.READY,
@@ -50,15 +56,24 @@ class OrchestratorController:
             OrchestratorState.FAILED,
             OrchestratorState.COMPLETED,
             OrchestratorState.CANCELLED,
+            OrchestratorState.CANCELLATION_FAILED,
         },
         OrchestratorState.RETRYING: {
-            OrchestratorState.READY, OrchestratorState.EXECUTING,
-            OrchestratorState.FAILED, OrchestratorState.CANCELLED
+            OrchestratorState.READY,
+            OrchestratorState.EXECUTING,
+            OrchestratorState.FAILED,
+            OrchestratorState.CANCELLED,
+            OrchestratorState.CANCELLATION_FAILED,
         },
         OrchestratorState.BLOCKED: set(),
         OrchestratorState.COMPLETED: set(),
         OrchestratorState.FAILED: set(),
         OrchestratorState.CANCELLED: set(),
+        OrchestratorState.CANCELLING: {
+            OrchestratorState.CANCELLED,
+            OrchestratorState.CANCELLATION_FAILED,
+        },
+        OrchestratorState.CANCELLATION_FAILED: set(),
     }
 
     def __init__(
@@ -84,7 +99,8 @@ class OrchestratorController:
         )
         self._lock = RLock()
         self._step_admission = Lock()
-        self._cancellation = Event()
+        self.cancellation_context = CancellationContext()
+        self._cancellation = self.cancellation_context.event
 
         if limits is None:
             from velix_agent.orchestrator.models import ExecutionLimits
@@ -105,7 +121,11 @@ class OrchestratorController:
     def _transition_to(self, state: OrchestratorState) -> None:
         """Apply a validated orchestrator state transition."""
         with self._lock:
-            if self._is_cancelled() and state != OrchestratorState.CANCELLED:
+            if self._is_cancelled() and state not in (
+                OrchestratorState.CANCELLED,
+                OrchestratorState.CANCELLING,
+                OrchestratorState.CANCELLATION_FAILED,
+            ):
                 return
             current = self.context.orchestrator_state
             if current == state:
@@ -116,11 +136,19 @@ class OrchestratorController:
 
     def cancel(self) -> None:
         """Cancel execution of the plan."""
+        self.cancellation_context.cancel()
+        termination_confirmed = self.cancellation_context.termination_confirmed
+        if self.cancellation_context.has_active_execution and not termination_confirmed:
+            termination_confirmed = self.cancellation_context.wait_for_termination(
+                self.CANCELLATION_GRACE_SECONDS
+            )
         with self._lock:
-            self._cancellation.set()
             if self.context.orchestrator_state in (
-                OrchestratorState.COMPLETED, OrchestratorState.FAILED,
-                OrchestratorState.BLOCKED, OrchestratorState.CANCELLED,
+                OrchestratorState.COMPLETED,
+                OrchestratorState.FAILED,
+                OrchestratorState.BLOCKED,
+                OrchestratorState.CANCELLED,
+                OrchestratorState.CANCELLATION_FAILED,
             ):
                 return
             active_id = self.context.current_step_id
@@ -129,8 +157,12 @@ class OrchestratorController:
                     if step.step_id == active_id:
                         step.status = StepStatus.CANCELLED
                         break
-            self.context.current_step_id = None
-            self._transition_to(OrchestratorState.CANCELLED)
+            if termination_confirmed or not self.cancellation_context.has_active_execution:
+                self.context.current_step_id = None
+                self._transition_to(OrchestratorState.CANCELLED)
+            else:
+                self.context.current_step_id = None
+                self._transition_to(OrchestratorState.CANCELLATION_FAILED)
 
     def _is_cancelled(self) -> bool:
         return self._cancellation.is_set()
@@ -148,6 +180,8 @@ class OrchestratorController:
             OrchestratorState.BLOCKED,
             OrchestratorState.COMPLETED,
             OrchestratorState.CANCELLED,
+            OrchestratorState.CANCELLING,
+            OrchestratorState.CANCELLATION_FAILED,
         ):
             return None
 
@@ -217,6 +251,7 @@ class OrchestratorController:
             OrchestratorState.BLOCKED,
             OrchestratorState.COMPLETED,
             OrchestratorState.CANCELLED,
+            OrchestratorState.CANCELLATION_FAILED,
         ):
             return
 
@@ -313,6 +348,7 @@ class OrchestratorController:
             OrchestratorState.BLOCKED,
             OrchestratorState.COMPLETED,
             OrchestratorState.CANCELLED,
+            OrchestratorState.CANCELLATION_FAILED,
         ):
             self.step()
 
