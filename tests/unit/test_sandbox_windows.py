@@ -211,8 +211,7 @@ def test_appcontainer_prototype_identity_and_cleanup(tmp_path: Path) -> None:
             launch.process.hProcess, launch.appcontainer_sid
         )
     finally:
-        windows_backend.TerminateProcess(launch.process.hProcess, 1)
-        launch.close()
+        launch.cleanup(terminate=True)
 
 
 @pytest.mark.skipif(platform.system() != "Windows", reason="Windows-specific prototype")
