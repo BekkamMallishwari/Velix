@@ -6,7 +6,9 @@ import subprocess
 import threading
 import time
 import typing
+import uuid
 from ctypes import wintypes
+from dataclasses import dataclass
 
 from velix_agent.capabilities import CapabilityStatus
 from velix_agent.core.logging import get_logger
@@ -19,6 +21,10 @@ from velix_agent.sandbox.result import (
 )
 
 logger = get_logger("sandbox.windows")
+
+
+class _WinDLLFactory(typing.Protocol):
+    def __call__(self, name: str, *, use_last_error: bool = False) -> ctypes.CDLL: ...
 
 # Define Win32 API structs and constants
 class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
@@ -65,10 +71,74 @@ JOB_OBJECT_LIMIT_JOB_MEMORY = 0x0200
 
 JobObjectExtendedLimitInformation = 9
 CREATE_SUSPENDED = 0x00000004
+EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
+ERROR_INSUFFICIENT_BUFFER = 122
+WAIT_OBJECT_0 = 0
+WAIT_TIMEOUT = 258
+WAIT_FAILED = 0xFFFFFFFF
+TOKEN_QUERY = 0x0008
+TokenIsAppContainer = 29
+TokenAppContainerSid = 31
+
+
+class SECURITY_CAPABILITIES(ctypes.Structure):
+    _fields_ = [
+        ("AppContainerSid", ctypes.c_void_p),
+        ("Capabilities", ctypes.c_void_p),
+        ("CapabilityCount", wintypes.DWORD),
+        ("Reserved", wintypes.DWORD),
+    ]
+
+
+class TOKEN_APPCONTAINER_INFORMATION(ctypes.Structure):
+    """TOKEN_APPCONTAINER_INFORMATION (TokenAppContainerSid)."""
+
+    _fields_ = [("TokenAppContainer", ctypes.c_void_p)]
+
+
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class STARTUPINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("StartupInfo", STARTUPINFOW),
+        ("lpAttributeList", ctypes.c_void_p),
+    ]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
 
 if platform.system() == "Windows":
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-    ntdll = ctypes.windll.ntdll  # type: ignore[attr-defined]
+    _windll = typing.cast(_WinDLLFactory, ctypes.WinDLL)  # type: ignore[attr-defined]
+    kernel32 = _windll("kernel32", use_last_error=True)
+    ntdll = _windll("ntdll", use_last_error=True)
 
     CreateJobObjectW = kernel32.CreateJobObjectW
     CreateJobObjectW.restype = wintypes.HANDLE
@@ -94,17 +164,187 @@ if platform.system() == "Windows":
     CloseHandle = kernel32.CloseHandle
     CloseHandle.restype = wintypes.BOOL
     CloseHandle.argtypes = [wintypes.HANDLE]
+    TerminateProcess = kernel32.TerminateProcess
+    TerminateProcess.restype = wintypes.BOOL
+    TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    WaitForSingleObject = kernel32.WaitForSingleObject
+    WaitForSingleObject.restype = wintypes.DWORD
+    WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 
     NtResumeProcess = ntdll.NtResumeProcess
     NtResumeProcess.restype = ctypes.c_long
     NtResumeProcess.argtypes = [wintypes.HANDLE]
+
+    userenv = _windll("userenv", use_last_error=True)
+    CreateAppContainerProfile = userenv.CreateAppContainerProfile
+    CreateAppContainerProfile.restype = wintypes.LONG
+    CreateAppContainerProfile.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    DeleteAppContainerProfile = userenv.DeleteAppContainerProfile
+    DeleteAppContainerProfile.restype = wintypes.LONG
+    DeleteAppContainerProfile.argtypes = [wintypes.LPCWSTR]
+
+    advapi32 = _windll("advapi32", use_last_error=True)
+    OpenProcessToken = advapi32.OpenProcessToken
+    OpenProcessToken.restype = wintypes.BOOL
+    OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    GetTokenInformation = advapi32.GetTokenInformation
+    GetTokenInformation.restype = wintypes.BOOL
+    GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    CloseHandle = kernel32.CloseHandle
+    CloseHandle.restype = wintypes.BOOL
+    CloseHandle.argtypes = [wintypes.HANDLE]
+    InitializeProcThreadAttributeList = kernel32.InitializeProcThreadAttributeList
+    UpdateProcThreadAttribute = kernel32.UpdateProcThreadAttribute
+    DeleteProcThreadAttributeList = kernel32.DeleteProcThreadAttributeList
+    CreateProcessW = kernel32.CreateProcessW
+    CreateProcessW.restype = wintypes.BOOL
+    CreateProcessW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(STARTUPINFOW),
+        ctypes.POINTER(PROCESS_INFORMATION),
+    ]
+    FreeSid = advapi32.FreeSid
+    FreeSid.argtypes = [ctypes.c_void_p]
+    FreeSid.restype = ctypes.c_void_p
+    EqualSid = advapi32.EqualSid
+    EqualSid.restype = wintypes.BOOL
+    EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    InitializeProcThreadAttributeList.restype = wintypes.BOOL
+    InitializeProcThreadAttributeList.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)
+    ]
+    UpdateProcThreadAttribute.restype = wintypes.BOOL
+    UpdateProcThreadAttribute.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    DeleteProcThreadAttributeList.restype = None
+    DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
 else:
     CreateJobObjectW = None  # type: ignore[assignment]
     SetInformationJobObject = None  # type: ignore[assignment]
     AssignProcessToJobObject = None  # type: ignore[assignment]
     TerminateJobObject = None  # type: ignore[assignment]
     CloseHandle = None  # type: ignore[assignment]
+    TerminateProcess = None  # type: ignore[assignment]
+    WaitForSingleObject = None  # type: ignore[assignment]
     NtResumeProcess = None  # type: ignore[assignment]
+    CreateAppContainerProfile = None  # type: ignore[assignment]
+    DeleteAppContainerProfile = None  # type: ignore[assignment]
+    OpenProcessToken = None  # type: ignore[assignment]
+    GetTokenInformation = None  # type: ignore[assignment]
+    InitializeProcThreadAttributeList = None  # type: ignore[assignment]
+    UpdateProcThreadAttribute = None  # type: ignore[assignment]
+    DeleteProcThreadAttributeList = None  # type: ignore[assignment]
+    CreateProcessW = None  # type: ignore[assignment]
+    FreeSid = None  # type: ignore[assignment]
+    EqualSid = None  # type: ignore[assignment]
+
+
+@dataclass
+class AppContainerLaunch:
+    profile_name: str
+    appcontainer_sid: ctypes.c_void_p
+    process: PROCESS_INFORMATION
+    attribute_buffer: ctypes.Array[ctypes.c_byte]
+    startup_info: STARTUPINFOEXW
+    attribute_list_owned: bool = True
+    sid_owned: bool = True
+    process_handle_owned: bool = True
+    thread_handle_owned: bool = True
+    profile_owned: bool = True
+
+    def cleanup(self, terminate: bool = False) -> None:
+        """Idempotently clean native resources and report all cleanup failures."""
+        if platform.system() != "Windows":
+            return
+        errors: list[str] = []
+        process_terminated = not terminate
+        if self.process_handle_owned and self.process.hProcess and not terminate:
+            wait_result = WaitForSingleObject(self.process.hProcess, 0)
+            if wait_result != WAIT_OBJECT_0:
+                raise SandboxError(
+                    "AppContainer process is still alive; use cleanup(terminate=True) "
+                    "and wait for termination before closing the launch"
+                )
+            process_terminated = True
+        if terminate and self.process_handle_owned and self.process.hProcess:
+            if not TerminateProcess(self.process.hProcess, 1):
+                errors.append(str(_win32_error("TerminateProcess")))
+            wait_result = WaitForSingleObject(self.process.hProcess, 5000)
+            if wait_result != WAIT_OBJECT_0:
+                wait_error = _last_error()
+                errors.append(
+                    f"WaitForSingleObject failed or timed out ({wait_result}, "
+                    f"Win32 error {wait_error})"
+                )
+            else:
+                process_terminated = True
+        if self.attribute_list_owned and self.startup_info.lpAttributeList:
+            DeleteProcThreadAttributeList(self.startup_info.lpAttributeList)
+            self.attribute_list_owned = False
+        if self.thread_handle_owned and self.process.hThread:
+            if CloseHandle(self.process.hThread):
+                self.thread_handle_owned = False
+            else:
+                errors.append(str(_win32_error("CloseHandle(thread)")))
+        if process_terminated and self.process_handle_owned and self.process.hProcess:
+            if CloseHandle(self.process.hProcess):
+                self.process_handle_owned = False
+            else:
+                errors.append(str(_win32_error("CloseHandle(process)")))
+        if self.sid_owned and self.appcontainer_sid:
+            if FreeSid(self.appcontainer_sid):
+                error = _last_error()
+                errors.append(f"FreeSid failed (Win32 error {error})")
+            else:
+                self.sid_owned = False
+        if self.profile_owned and process_terminated:
+            if DeleteAppContainerProfile(self.profile_name) != 0:
+                errors.append(str(_win32_error("DeleteAppContainerProfile")))
+            else:
+                self.profile_owned = False
+        if errors:
+            raise SandboxError("AppContainer cleanup failed: " + "; ".join(errors))
+
+    def close(self) -> None:
+        """Clean up a launch that is already known to be terminated."""
+        self.cleanup(terminate=False)
+
+
+def _win32_error(operation: str) -> SandboxError:
+    return SandboxError(f"{operation} failed (Win32 error {_last_error()})")
+
+
+def _last_error() -> int:
+    return int(getattr(ctypes, "get_last_error", lambda: 0)())
+
+
+def _sid_release(sid: ctypes.c_void_p) -> None:
+    """Release a SID returned by CreateAppContainerProfile (the API requires FreeSid)."""
+    if FreeSid(sid):
+        raise SandboxError(f"FreeSid failed (Win32 error {_last_error()})")
 
 
 class WindowsSandboxBackend(SandboxBackend):
@@ -116,6 +356,149 @@ class WindowsSandboxBackend(SandboxBackend):
     """
 
     MAX_OUTPUT_BYTES = 50_000
+
+    @staticmethod
+    def launch_appcontainer_suspended(command: list[str], cwd: str) -> AppContainerLaunch:
+        """Launch a suspended process with an AppContainer token.
+
+        This is a prototype-only primitive. It deliberately does not alter ACLs,
+        join a Job Object, or advertise filesystem isolation. Callers must close
+        the returned native handles and delete the profile.
+        """
+        if platform.system() != "Windows":
+            raise SandboxError("AppContainer prototype requires Windows.")
+        if not command or not cwd:
+            raise SandboxError("AppContainer prototype requires a command and cwd.")
+
+        profile_name = f"VelixAgent.Prototype.{uuid.uuid4()}"
+        sid = ctypes.c_void_p()
+        hr = CreateAppContainerProfile(
+            profile_name, profile_name, "VelixAgent prototype", None, 0, ctypes.byref(sid)
+        )
+        if hr != 0 or not sid.value:
+            if sid.value:
+                with contextlib.suppress(Exception):
+                    _sid_release(sid)
+            raise SandboxError(f"CreateAppContainerProfile failed (HRESULT {hr})")
+
+        attribute_buffer: ctypes.Array[ctypes.c_byte] | None = None
+        startup = STARTUPINFOEXW()
+        process_info = PROCESS_INFORMATION()
+        launch: AppContainerLaunch | None = None
+        attribute_list_initialized = False
+        try:
+            startup.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+            required = ctypes.c_size_t(0)
+            InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(required))
+            size_error = _last_error()
+            if required.value == 0 or size_error != ERROR_INSUFFICIENT_BUFFER:
+                raise SandboxError(
+                    "InitializeProcThreadAttributeList(size) failed "
+                    f"(Win32 error {size_error})"
+                )
+            attribute_buffer = (ctypes.c_byte * required.value)()
+            startup.lpAttributeList = ctypes.cast(attribute_buffer, ctypes.c_void_p)
+            if not InitializeProcThreadAttributeList(
+                startup.lpAttributeList, 1, 0, ctypes.byref(required)
+            ):
+                raise _win32_error("InitializeProcThreadAttributeList")
+            attribute_list_initialized = True
+
+            security = SECURITY_CAPABILITIES(AppContainerSid=sid.value)
+            if not UpdateProcThreadAttribute(
+                startup.lpAttributeList,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                ctypes.byref(security),
+                ctypes.sizeof(security),
+                None,
+                None,
+            ):
+                raise _win32_error("UpdateProcThreadAttribute")
+
+            command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+            if not CreateProcessW(
+                None,
+                command_line,
+                None,
+                None,
+                False,
+                CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                None,
+                cwd,
+                ctypes.byref(startup.StartupInfo),
+                ctypes.byref(process_info),
+            ):
+                raise _win32_error("CreateProcessW(AppContainer)")
+
+            launch = AppContainerLaunch(
+                profile_name, sid, process_info, attribute_buffer, startup
+            )
+            sid = ctypes.c_void_p()
+            if not WindowsSandboxBackend.verify_appcontainer_identity(
+                launch.process.hProcess, launch.appcontainer_sid
+            ):
+                raise SandboxError(
+                    "Created process did not match the expected AppContainer identity"
+                )
+            return launch
+        except Exception:
+            if launch is not None:
+                try:
+                    launch.cleanup(terminate=True)
+                except SandboxError as cleanup_error:
+                    raise SandboxError(
+                        f"AppContainer initialization failed; {cleanup_error}"
+                    ) from cleanup_error
+                raise
+            if attribute_list_initialized and startup.lpAttributeList:
+                with contextlib.suppress(Exception):
+                    DeleteProcThreadAttributeList(startup.lpAttributeList)
+            for handle in (process_info.hThread, process_info.hProcess):
+                if handle:
+                    with contextlib.suppress(Exception):
+                        CloseHandle(handle)
+            if sid.value:
+                with contextlib.suppress(Exception):
+                    _sid_release(sid)
+            with contextlib.suppress(Exception):
+                DeleteAppContainerProfile(profile_name)
+            raise
+
+    @staticmethod
+    def verify_appcontainer_identity(
+        process_handle: wintypes.HANDLE, expected_sid: ctypes.c_void_p
+    ) -> bool:
+        """Verify the process token is an AppContainer with a non-null package SID."""
+        if platform.system() != "Windows":
+            raise SandboxError("AppContainer identity verification requires Windows.")
+        token = wintypes.HANDLE()
+        if not OpenProcessToken(process_handle, TOKEN_QUERY, ctypes.byref(token)):
+            raise _win32_error("OpenProcessToken")
+        try:
+            is_appcontainer = wintypes.DWORD()
+            returned = wintypes.DWORD()
+            if not GetTokenInformation(
+                token, TokenIsAppContainer, ctypes.byref(is_appcontainer),
+                ctypes.sizeof(is_appcontainer), ctypes.byref(returned)
+            ):
+                raise _win32_error("GetTokenInformation(TokenIsAppContainer)")
+            appcontainer_info = TOKEN_APPCONTAINER_INFORMATION()
+            if not GetTokenInformation(
+                token, TokenAppContainerSid, ctypes.byref(appcontainer_info),
+                ctypes.sizeof(appcontainer_info), ctypes.byref(returned)
+            ):
+                raise _win32_error("GetTokenInformation(TokenAppContainerSid)")
+            return bool(is_appcontainer.value) and bool(
+                appcontainer_info.TokenAppContainer
+            ) and bool(
+                EqualSid(
+                    appcontainer_info.TokenAppContainer,
+                    expected_sid,
+                )
+            )
+        finally:
+            CloseHandle(token)
 
     @classmethod
     def get_capabilities(cls) -> SandboxCapabilities:

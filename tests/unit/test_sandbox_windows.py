@@ -1,3 +1,4 @@
+import ctypes
 import io
 import logging
 import platform
@@ -8,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import velix_agent.sandbox.backends.windows as windows_backend
 from velix_agent.sandbox.backends.windows import WindowsSandboxBackend
 from velix_agent.sandbox.manager import SandboxManager
 from velix_agent.sandbox.policy import SandboxPolicy
@@ -197,6 +199,252 @@ def test_cross_platform_import() -> None:
         # This is enough to verify it doesn't crash on import/instantiation
     except Exception as e:
         pytest.fail(f"Importing Windows backend failed: {e}")
+
+
+@pytest.mark.skipif(platform.system() != "Windows", reason="Windows-specific prototype")
+def test_appcontainer_prototype_identity_and_cleanup(tmp_path: Path) -> None:
+    launch = WindowsSandboxBackend.launch_appcontainer_suspended(
+        [sys.executable, "-c", "import time; time.sleep(30)"], str(tmp_path)
+    )
+    try:
+        assert WindowsSandboxBackend.verify_appcontainer_identity(
+            launch.process.hProcess, launch.appcontainer_sid
+        )
+    finally:
+        windows_backend.TerminateProcess(launch.process.hProcess, 1)
+        launch.close()
+
+
+@pytest.mark.skipif(platform.system() != "Windows", reason="Windows-specific prototype")
+def test_appcontainer_prototype_does_not_fallback_on_create_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(windows_backend, "CreateProcessW", lambda *args: 0)
+    with pytest.raises(SandboxError, match=r"CreateProcessW\(AppContainer\)"):
+        WindowsSandboxBackend.launch_appcontainer_suspended(
+            [sys.executable, "-c", "pass"], str(tmp_path)
+        )
+
+
+def _force_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(windows_backend.platform, "system", lambda: "Windows")
+
+
+@pytest.mark.parametrize("stage", ["profile", "sid", "size", "init", "update", "process"])
+def test_appcontainer_initialization_failures_are_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    _force_windows(monkeypatch)
+    if stage == "profile":
+        monkeypatch.setattr(windows_backend, "CreateAppContainerProfile", lambda *args: 1)
+    else:
+
+        def profile(*args: object) -> int:
+            sid_out = args[-1]
+            ctypes.cast(sid_out, ctypes.POINTER(ctypes.c_void_p)).contents.value = (
+                1234 if stage != "sid" else 0
+            )
+            return 0
+
+        monkeypatch.setattr(windows_backend, "CreateAppContainerProfile", profile)
+        if stage == "size":
+
+            def size_fail(*args: object) -> bool:
+                ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_size_t)).contents.value = 0
+                return False
+
+            monkeypatch.setattr(windows_backend, "InitializeProcThreadAttributeList", size_fail)
+        elif stage == "init":
+            calls = [0]
+
+            def init_fail(*args: object) -> bool:
+                calls[0] += 1
+                ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_size_t)).contents.value = 8
+                return calls[0] == 1
+
+            monkeypatch.setattr(windows_backend, "InitializeProcThreadAttributeList", init_fail)
+        elif stage == "update":
+            monkeypatch.setattr(
+                windows_backend,
+                "InitializeProcThreadAttributeList",
+                lambda *args: (
+                    ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_size_t)).__setattr__(
+                        "contents", ctypes.c_size_t(8)
+                    )
+                    or True
+                ),
+            )
+            monkeypatch.setattr(windows_backend, "UpdateProcThreadAttribute", lambda *args: False)
+        elif stage == "process":
+            monkeypatch.setattr(
+                windows_backend, "InitializeProcThreadAttributeList", lambda *args: True
+            )
+            monkeypatch.setattr(windows_backend, "UpdateProcThreadAttribute", lambda *args: True)
+            monkeypatch.setattr(windows_backend, "CreateProcessW", lambda *args: False)
+    with pytest.raises(SandboxError):
+        WindowsSandboxBackend.launch_appcontainer_suspended(["python", "-c", "pass"], str(tmp_path))
+
+
+def test_appcontainer_profile_failure_releases_returned_sid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force_windows(monkeypatch)
+    sid = ctypes.c_void_p(1234)
+    def profile_failure(*args: object) -> int:
+        ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_void_p)).contents.value = sid.value
+        return 1
+
+    monkeypatch.setattr(windows_backend, "CreateAppContainerProfile", profile_failure)
+    free_sid = MagicMock()
+    monkeypatch.setattr(windows_backend, "FreeSid", free_sid)
+
+    with pytest.raises(SandboxError):
+        WindowsSandboxBackend.launch_appcontainer_suspended(["python"], str(tmp_path))
+
+    free_sid.assert_called_once()
+
+
+def test_appcontainer_command_line_and_inheritance_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force_windows(monkeypatch)
+
+    def profile(*args: object) -> int:
+        ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_void_p)).contents.value = 1234
+        return 0
+
+    monkeypatch.setattr(windows_backend, "CreateAppContainerProfile", profile)
+
+    def initialize(*args: object) -> bool:
+        ctypes.cast(args[-1], ctypes.POINTER(ctypes.c_size_t)).contents.value = 8
+        return True
+
+    monkeypatch.setattr(windows_backend, "InitializeProcThreadAttributeList", initialize)
+    monkeypatch.setattr(
+        windows_backend.ctypes,
+        "get_last_error",
+        lambda: windows_backend.ERROR_INSUFFICIENT_BUFFER,
+        raising=False,
+    )
+    monkeypatch.setattr(windows_backend, "UpdateProcThreadAttribute", lambda *args: True)
+    captured: dict[str, object] = {}
+
+    def create_process(*args: object) -> bool:
+        captured["command_line"] = ctypes.wstring_at(args[1])
+        captured["inherit_handles"] = args[4]
+        return False
+
+    monkeypatch.setattr(windows_backend, "CreateProcessW", create_process)
+    monkeypatch.setattr(windows_backend, "DeleteProcThreadAttributeList", lambda *args: None)
+    monkeypatch.setattr(windows_backend, "FreeSid", lambda *args: 1)
+    monkeypatch.setattr(windows_backend, "DeleteAppContainerProfile", lambda *args: 0)
+
+    command = ["tool.exe", "arg with spaces", 'quote"inside']
+    with pytest.raises(SandboxError, match=r"CreateProcessW\(AppContainer\)"):
+        WindowsSandboxBackend.launch_appcontainer_suspended(command, str(tmp_path))
+
+    assert captured["command_line"] == subprocess.list2cmdline(command)
+    assert captured["inherit_handles"] is False
+
+
+def test_appcontainer_identity_verification_rejects_sid_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force_windows(monkeypatch)
+    monkeypatch.setattr(windows_backend, "OpenProcessToken", lambda *args: True)
+    monkeypatch.setattr(windows_backend, "GetTokenInformation", lambda *args: True)
+    monkeypatch.setattr(windows_backend, "EqualSid", lambda *args: False)
+    monkeypatch.setattr(windows_backend, "CloseHandle", lambda *args: True)
+    with pytest.raises(AssertionError):
+        assert WindowsSandboxBackend.verify_appcontainer_identity(1, ctypes.c_void_p(2))
+
+
+def test_appcontainer_cleanup_preserves_process_when_wait_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force_windows(monkeypatch)
+    launch = windows_backend.AppContainerLaunch(
+        "profile",
+        ctypes.c_void_p(1),
+        windows_backend.PROCESS_INFORMATION(10, 11, 0, 0),
+        (ctypes.c_byte * 1)(),
+            windows_backend.STARTUPINFOEXW(),
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        windows_backend, "TerminateProcess", lambda *args: calls.append("terminate") or True
+    )
+    monkeypatch.setattr(
+        windows_backend, "WaitForSingleObject", lambda *args: windows_backend.WAIT_TIMEOUT
+    )
+    monkeypatch.setattr(
+        windows_backend, "DeleteProcThreadAttributeList", lambda *args: calls.append("attrs")
+    )
+    monkeypatch.setattr(
+        windows_backend, "CloseHandle", lambda handle: calls.append(f"close:{handle}") or True
+    )
+    monkeypatch.setattr(windows_backend, "FreeSid", lambda *args: calls.append("sid") or 1)
+    monkeypatch.setattr(
+        windows_backend, "DeleteAppContainerProfile", lambda *args: calls.append("profile") or 0
+    )
+    with pytest.raises(SandboxError):
+        launch.cleanup(terminate=True)
+    assert "close:10" not in calls
+    assert "profile" not in calls
+
+
+def test_appcontainer_cleanup_is_idempotent_and_reports_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force_windows(monkeypatch)
+    launch = windows_backend.AppContainerLaunch(
+        "profile",
+        ctypes.c_void_p(1),
+        windows_backend.PROCESS_INFORMATION(0, 0, 0, 0),
+        (ctypes.c_byte * 1)(),
+            windows_backend.STARTUPINFOEXW(),
+    )
+    monkeypatch.setattr(windows_backend, "DeleteProcThreadAttributeList", lambda *args: None)
+    monkeypatch.setattr(windows_backend, "FreeSid", lambda *args: 0)
+    monkeypatch.setattr(windows_backend, "DeleteAppContainerProfile", lambda *args: 1)
+    with pytest.raises(SandboxError, match="cleanup failed"):
+        launch.close()
+
+
+def test_appcontainer_cleanup_retries_only_failed_process_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force_windows(monkeypatch)
+    launch = windows_backend.AppContainerLaunch(
+        "profile",
+        ctypes.c_void_p(1),
+        windows_backend.PROCESS_INFORMATION(10, 11, 0, 0),
+        (ctypes.c_byte * 1)(),
+        windows_backend.STARTUPINFOEXW(),
+    )
+    monkeypatch.setattr(
+        windows_backend,
+        "WaitForSingleObject",
+        lambda *args: windows_backend.WAIT_OBJECT_0,
+    )
+    close_calls: list[int] = []
+
+    def close_handle(handle: int) -> bool:
+        close_calls.append(handle)
+        return handle != 10 or close_calls.count(handle) > 1
+
+    monkeypatch.setattr(windows_backend, "CloseHandle", close_handle)
+    monkeypatch.setattr(windows_backend, "FreeSid", lambda *args: 0)
+    monkeypatch.setattr(windows_backend, "DeleteAppContainerProfile", lambda *args: 0)
+
+    with pytest.raises(SandboxError, match=r"CloseHandle\(process\)"):
+        launch.close()
+
+    launch.close()
+
+    assert close_calls == [11, 10, 10]
+    assert not launch.thread_handle_owned
+    assert not launch.process_handle_owned
 
 
 # ===========================================================================
