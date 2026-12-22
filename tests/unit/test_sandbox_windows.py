@@ -235,6 +235,10 @@ def test_appcontainer_initialization_failures_are_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     _force_windows(monkeypatch)
+    # The profile mock below returns a sentinel address, not a SID allocated by
+    # Windows.  Never pass that address to the real FreeSid on Windows: doing so
+    # is an invalid native free and can corrupt the process heap.
+    monkeypatch.setattr(windows_backend, "FreeSid", lambda *args: 0)
     if stage == "profile":
         monkeypatch.setattr(windows_backend, "CreateAppContainerProfile", lambda *args: 1)
     else:

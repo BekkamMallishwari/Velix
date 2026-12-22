@@ -320,6 +320,7 @@ class AppContainerLaunch:
                 errors.append(f"FreeSid failed (Win32 error {error})")
             else:
                 self.sid_owned = False
+                self.appcontainer_sid = ctypes.c_void_p()
         if self.profile_owned and process_terminated:
             if DeleteAppContainerProfile(self.profile_name) != 0:
                 errors.append(str(_win32_error("DeleteAppContainerProfile")))
@@ -345,6 +346,9 @@ def _sid_release(sid: ctypes.c_void_p) -> None:
     """Release a SID returned by CreateAppContainerProfile (the API requires FreeSid)."""
     if FreeSid(sid):
         raise SandboxError(f"FreeSid failed (Win32 error {_last_error()})")
+    # FreeSid returns NULL on success.  Clear the owner immediately so callers
+    # cannot accidentally pass the released address to FreeSid a second time.
+    sid.value = None
 
 
 class WindowsSandboxBackend(SandboxBackend):
