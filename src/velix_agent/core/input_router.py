@@ -26,15 +26,16 @@ EXT_PATTERN = (
     r"css|xml|docx?|pptx?))"
 )
 
-# Match Quoted paths. Starts with ~, /, ./, ../ or ends with a known extension.
+# Match Quoted paths. Starts with ~, /, ./, ../, Windows drive (C:/ or C:\)
+# or ends with a known extension.
 QUOTED_PATH_PATTERN = (
-    rf"(?P<quote>[\"'])(?P<qpath>(?:~/|/|\./|\.\./)[^\"']+?|[^\"']+?{EXT_PATTERN})(?P=quote)"
+    rf"(?P<quote>[\"'])(?P<qpath>(?:~/|/|\./|\.\./|[A-Za-z]:[/\\\\])[^\"']+?|[^\"']+?{EXT_PATTERN})(?P=quote)"
 )
 
 # Match Unquoted paths. Must be preceded by start of string or whitespace.
-# Starts with ~, /, ./, ../ or ends with a known extension.
+# Starts with ~, /, ./, ../, Windows drive (e.g. C:/ or C:\) or ends with a known extension.
 UNQUOTED_PATH_PATTERN = (
-    rf"(?P<upath>(?:^|(?<=\s))(?:(?:~/|/|\./|\.\./)[^\s\"']+|[^\s\"']+?{EXT_PATTERN}))"
+    rf"(?P<upath>(?:^|(?<=\s))(?:(?:~/|/|\./|\.\./|[A-Za-z]:[/\\\\])[^\s\"']+|[^\s\"']+?{EXT_PATTERN}))"
 )
 
 # Combine into one master pattern

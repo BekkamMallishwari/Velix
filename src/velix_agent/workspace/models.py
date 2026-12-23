@@ -18,6 +18,43 @@ class SeedErrorKind(StrEnum):
     PATH_TRAVERSAL = "path_traversal"
 
 
+@dataclass(frozen=True)
+class WorkspaceContext:
+    """Authoritative roots for one autonomous task.
+
+    ``active_root`` is the only root permitted for autonomous inspection and
+    execution.  The original root is retained solely for reconciliation.
+    """
+
+    original_root: Path
+    active_root: Path
+    lifecycle: str = "active"
+
+    def __post_init__(self) -> None:
+        original = self.original_root.expanduser().resolve()
+        active = self.active_root.expanduser().resolve()
+        if not original.is_dir() or not active.is_dir():
+            raise ValueError("Workspace context roots must be existing directories")
+        if self.lifecycle != "host" and original == active:
+            raise ValueError("Shadow workspace roots must be distinct directories")
+        object.__setattr__(self, "original_root", original)
+        object.__setattr__(self, "active_root", active)
+
+    @classmethod
+    def from_shadow(cls, original_root: Path | str, shadow_root: Path | str) -> "WorkspaceContext":
+        return cls(Path(original_root), Path(shadow_root))
+
+    def require_active(self) -> Path:
+        """Return the active root or fail closed if its lifecycle ended."""
+        if self.lifecycle not in ("active", "host") or not self.active_root.is_dir():
+            raise ValueError("Active workspace is missing or no longer valid")
+        return self.active_root
+
+    def invalidate(self) -> None:
+        """End execution access after discard or another lifecycle transition."""
+        object.__setattr__(self, "lifecycle", "discarded")
+
+
 FATAL_ERROR_KINDS: set[SeedErrorKind] = {
     SeedErrorKind.READ_ERROR,
     SeedErrorKind.PATH_TRAVERSAL,

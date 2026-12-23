@@ -54,6 +54,14 @@ def _has_output_limit(caps: object) -> bool:
     return getattr(caps, "output_limit", "NOT_AVAILABLE") == "SUPPORTED"
 
 
+def _require_operational_sandbox(manager: SandboxManager) -> None:
+    if _SYSTEM != "Darwin":
+        return
+    diagnostics = manager.backend.platform_diagnostics()  # type: ignore[union-attr]
+    if diagnostics.get("operational_sandbox") is False:
+        pytest.skip("macOS Seatbelt is unavailable on this host")
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -100,6 +108,7 @@ def test_stress_timeout_under_cpu_load(
     The outer wall-clock check ensures we don't block the test suite even if
     the sandbox kill mechanism fails to fire.
     """
+    _require_operational_sandbox(manager)
     import signal
 
     if not _has_timeout(caps):
@@ -160,6 +169,7 @@ def test_stress_bounded_memory_allocation(
     """Allocating more than the memory limit inside the sandbox
     must terminate cleanly or time out.
     """
+    _require_operational_sandbox(manager)
     if not _has_timeout(caps):
         pytest.skip(f"timeout={getattr(caps, 'timeout', 'N/A')} on {_SYSTEM}")
 
@@ -200,6 +210,7 @@ def test_stress_bounded_child_processes(
     manager: SandboxManager, workspace: Path, caps: object
 ) -> None:
     """Spawning more processes than the limit must fail securely."""
+    _require_operational_sandbox(manager)
     if not _has_timeout(caps):
         pytest.skip(f"timeout={getattr(caps, 'timeout', 'N/A')} on {_SYSTEM}")
 
@@ -255,6 +266,7 @@ def test_stress_large_stdout_is_truncated(
     This validates that the output-reading thread does not block the test
     suite even when the sandbox produces far more bytes than the limit.
     """
+    _require_operational_sandbox(manager)
     if not _has_output_limit(caps):
         pytest.skip(f"output_limit={getattr(caps, 'output_limit', 'N/A')} on {_SYSTEM}")
 
@@ -283,6 +295,7 @@ def test_stress_large_stderr_is_truncated(
     manager: SandboxManager, workspace: Path, caps: object
 ) -> None:
     """Producing 500 KiB of stderr must be truncated without hanging."""
+    _require_operational_sandbox(manager)
     if not _has_output_limit(caps):
         pytest.skip(f"output_limit={getattr(caps, 'output_limit', 'N/A')} on {_SYSTEM}")
 
@@ -320,6 +333,7 @@ def test_stress_runaway_child_cleanup_speed(
     This verifies that killpg/TerminateJobObject cleanup is not deferred.
     Only applicable on POSIX where killpg is available.
     """
+    _require_operational_sandbox(manager)
     if not _has_timeout(caps):
         pytest.skip(f"timeout={getattr(caps, 'timeout', 'N/A')} on {_SYSTEM}")
     if _SYSTEM != "Darwin":

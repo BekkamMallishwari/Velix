@@ -1,0 +1,550 @@
+"""Read-only Windows security-descriptor ownership primitives.
+
+This module deliberately does not modify ACLs.  The descriptor returned by
+GetNamedSecurityInfoW is copied before its API-owned allocation is released.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import platform
+import stat
+from ctypes import wintypes
+from dataclasses import dataclass
+from pathlib import Path
+
+
+class WindowsAclError(RuntimeError):
+    """A Windows security-descriptor operation failed."""
+
+    def __init__(self, message: str, *, mutation_uncertain: bool = False) -> None:
+        super().__init__(message)
+        self.mutation_uncertain = mutation_uncertain
+
+
+SE_FILE_OBJECT = 1
+DACL_SECURITY_INFORMATION = 0x00000004
+ERROR_SUCCESS = 0
+GRANT_ACCESS = 1
+TRUSTEE_IS_SID = 0
+TRUSTEE_IS_UNKNOWN = 1
+NO_MULTIPLE_TRUSTEE = 0
+OBJECT_INHERIT_ACE = 0x1
+CONTAINER_INHERIT_ACE = 0x2
+
+# Deliberately explicit workspace rights.  These omit WRITE_DAC, WRITE_OWNER,
+# ACCESS_SYSTEM_SECURITY, and all privilege-related rights.
+WORKSPACE_ACCESS_MASK = (
+    0x00000001  # FILE_READ_DATA / FILE_LIST_DIRECTORY
+    | 0x00000002  # FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x00000004  # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x00000008  # FILE_READ_EA
+    | 0x00000010  # FILE_WRITE_EA
+    | 0x00000020  # FILE_EXECUTE / FILE_TRAVERSE
+    | 0x00000080  # FILE_READ_ATTRIBUTES
+    | 0x00000100  # FILE_WRITE_ATTRIBUTES
+    | 0x00010000  # DELETE
+    | 0x00100000  # SYNCHRONIZE
+)
+
+
+@dataclass(frozen=True)
+class DaclState:
+    """DACL presence metadata copied from a native security descriptor."""
+
+    present: bool
+    defaulted: bool
+    empty: bool
+
+
+@dataclass(frozen=True)
+class SecurityDescriptorSnapshot:
+    """Immutable, Python-owned copy of a native security descriptor."""
+
+    descriptor: bytes
+    dacl: DaclState
+
+    @property
+    def descriptor_length(self) -> int:
+        return len(self.descriptor)
+
+
+class TRUSTEE_W(ctypes.Structure):
+    _fields_ = [
+        ("pMultipleTrustee", ctypes.c_void_p),
+        ("MultipleTrusteeOperation", wintypes.DWORD),
+        ("TrusteeForm", wintypes.DWORD),
+        ("TrusteeType", wintypes.DWORD),
+        ("ptstrName", ctypes.c_void_p),
+    ]
+
+
+class EXPLICIT_ACCESS_W(ctypes.Structure):
+    _fields_ = [
+        ("grfAccessPermissions", wintypes.DWORD),
+        ("grfAccessMode", wintypes.DWORD),
+        ("grfInheritance", wintypes.DWORD),
+        ("Trustee", TRUSTEE_W),
+    ]
+
+
+class ACL_SIZE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("AceCount", wintypes.DWORD),
+        ("AclBytesInUse", wintypes.DWORD),
+        ("AclBytesFree", wintypes.DWORD),
+    ]
+
+
+@dataclass
+class OwnedAcl:
+    """Ownership of an ACL allocated by SetEntriesInAclW."""
+
+    pointer: ctypes.c_void_p
+    _released: bool = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        if LocalFree is None:
+            raise WindowsAclError("LocalFree is unavailable while releasing ACL")
+        result = LocalFree(self.pointer)
+        if result:
+            raise _api_error("LocalFree")
+        self._released = True
+
+    def __enter__(self) -> OwnedAcl:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+
+
+@dataclass
+class WorkspaceAclGrant:
+    """Recorded state after a workspace DACL was applied and verified."""
+
+    workspace: Path
+    appcontainer_sid: ctypes.c_void_p
+    original: SecurityDescriptorSnapshot
+    applied: SecurityDescriptorSnapshot
+    access_mask: int
+    inheritance: int
+    state: str = "applied"
+    unresolved_current: SecurityDescriptorSnapshot | None = None
+    failure: str | None = None
+
+
+if platform.system() == "Windows":
+    _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+
+    GetNamedSecurityInfoW = _advapi32.GetNamedSecurityInfoW
+    GetNamedSecurityInfoW.restype = wintypes.DWORD
+    GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+
+    GetSecurityDescriptorDacl = _advapi32.GetSecurityDescriptorDacl
+    GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+
+    IsValidSecurityDescriptor = _advapi32.IsValidSecurityDescriptor
+    IsValidSecurityDescriptor.restype = wintypes.BOOL
+    IsValidSecurityDescriptor.argtypes = [ctypes.c_void_p]
+
+    GetSecurityDescriptorLength = _advapi32.GetSecurityDescriptorLength
+    GetSecurityDescriptorLength.restype = wintypes.DWORD
+    GetSecurityDescriptorLength.argtypes = [ctypes.c_void_p]
+
+    IsValidAcl = _advapi32.IsValidAcl
+    IsValidAcl.restype = wintypes.BOOL
+    IsValidAcl.argtypes = [ctypes.c_void_p]
+
+    GetAclInformation = _advapi32.GetAclInformation
+    GetAclInformation.restype = wintypes.BOOL
+    GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
+    GetAce = _advapi32.GetAce
+    GetAce.restype = wintypes.BOOL
+    GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    EqualSid = _advapi32.EqualSid
+    EqualSid.restype = wintypes.BOOL
+    EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+    IsValidSid = _advapi32.IsValidSid
+    IsValidSid.restype = wintypes.BOOL
+    IsValidSid.argtypes = [ctypes.c_void_p]
+
+    SetEntriesInAclW = _advapi32.SetEntriesInAclW
+    SetEntriesInAclW.restype = wintypes.DWORD
+    SetEntriesInAclW.argtypes = [
+        wintypes.DWORD, ctypes.POINTER(EXPLICIT_ACCESS_W), ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+
+    SetNamedSecurityInfoW = _advapi32.SetNamedSecurityInfoW
+    SetNamedSecurityInfoW.restype = wintypes.DWORD
+    SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+
+    LocalFree = _kernel32.LocalFree
+    LocalFree.restype = ctypes.c_void_p
+    LocalFree.argtypes = [ctypes.c_void_p]
+else:
+    GetNamedSecurityInfoW = None
+    GetSecurityDescriptorDacl = None
+    IsValidSecurityDescriptor = None
+    GetSecurityDescriptorLength = None
+    IsValidAcl = None
+    GetAclInformation = None
+    GetAce = None
+    EqualSid = None
+    IsValidSid = None
+    SetEntriesInAclW = None
+    SetNamedSecurityInfoW = None
+    LocalFree = None
+
+
+def _last_error() -> int:
+    return int(getattr(ctypes, "get_last_error", lambda: 0)())
+
+
+def _require_windows() -> None:
+    if platform.system() != "Windows":
+        raise WindowsAclError("Windows ACL operations require Windows")
+
+
+def _api_error(operation: str, code: int | None = None) -> WindowsAclError:
+    error = _last_error() if code is None else code
+    return WindowsAclError(f"{operation} failed (Win32 error {error})")
+
+
+def get_security_descriptor_dacl(descriptor: ctypes.c_void_p) -> DaclState:
+    """Read DACL presence from a valid native descriptor without retaining pointers."""
+    _require_windows()
+    if GetSecurityDescriptorDacl is None:
+        raise WindowsAclError("Windows security APIs are unavailable")
+    present = wintypes.BOOL()
+    dacl = ctypes.c_void_p()
+    defaulted = wintypes.BOOL()
+    if not GetSecurityDescriptorDacl(
+        descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
+    ):
+        raise _api_error("GetSecurityDescriptorDacl")
+    if not present.value:
+        return DaclState(present=False, defaulted=bool(defaulted.value), empty=False)
+    if not dacl.value:
+        return DaclState(present=True, defaulted=bool(defaulted.value), empty=True)
+    if IsValidAcl is None or not IsValidAcl(dacl):
+        raise _api_error("IsValidAcl")
+    # An ACL header's AclSize is the first WORD.  Reading this field is safe
+    # only after IsValidAcl accepted the pointer.
+    acl_bytes = ctypes.cast(dacl, ctypes.POINTER(ctypes.c_ubyte * 4)).contents
+    acl_size = int.from_bytes(bytes(acl_bytes[2:4]), "little")
+    return DaclState(
+        present=True,
+        defaulted=bool(defaulted.value),
+        empty=acl_size == 8,  # ACL header size with zero ACEs.
+    )
+
+
+def read_security_descriptor(path: str | Path) -> SecurityDescriptorSnapshot:
+    """Read and copy a file/directory security descriptor, then free its allocation."""
+    _require_windows()
+    if GetNamedSecurityInfoW is None or LocalFree is None:
+        raise WindowsAclError("Windows security APIs are unavailable")
+
+    descriptor = ctypes.c_void_p()
+    owner = ctypes.c_void_p()
+    group = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    sacl = ctypes.c_void_p()
+    error = GetNamedSecurityInfoW(
+        str(path), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        ctypes.byref(owner), ctypes.byref(group), ctypes.byref(dacl),
+        ctypes.byref(sacl), ctypes.byref(descriptor),
+    )
+    if error != ERROR_SUCCESS:
+        raise _api_error("GetNamedSecurityInfoW", int(error))
+    if not descriptor.value:
+        raise WindowsAclError("GetNamedSecurityInfoW returned a null security descriptor")
+
+    try:
+        if IsValidSecurityDescriptor is None or not IsValidSecurityDescriptor(descriptor):
+            raise WindowsAclError("GetNamedSecurityInfoW returned an invalid security descriptor")
+        if GetSecurityDescriptorLength is None:
+            raise WindowsAclError("GetSecurityDescriptorLength is unavailable")
+        length = int(GetSecurityDescriptorLength(descriptor))
+        if length <= 0:
+            raise WindowsAclError("GetSecurityDescriptorLength returned an invalid length")
+        copied = ctypes.string_at(descriptor, length)
+        dacl_state = get_security_descriptor_dacl(descriptor)
+        return SecurityDescriptorSnapshot(descriptor=copied, dacl=dacl_state)
+    finally:
+        if LocalFree(descriptor):
+            raise _api_error("LocalFree")
+
+
+def construct_derived_acl(
+    snapshot: SecurityDescriptorSnapshot, appcontainer_sid: ctypes.c_void_p | int
+) -> OwnedAcl:
+    """Construct an owned DACL preserving the snapshot and granting workspace rights.
+
+    The returned ACL is allocated by Windows and must be released with
+    ``OwnedAcl.release()``.  This function never applies the ACL to a file.
+    """
+    _require_windows()
+    if SetEntriesInAclW is None or IsValidSid is None or IsValidAcl is None:
+        raise WindowsAclError("Windows ACL construction APIs are unavailable")
+    if not snapshot.dacl.present:
+        raise WindowsAclError("Cannot derive an ACL from an absent DACL")
+    if WORKSPACE_ACCESS_MASK & 0x00040000 or WORKSPACE_ACCESS_MASK & 0x00080000:
+        raise WindowsAclError("Workspace access mask contains forbidden security rights")
+
+    sid_pointer = (
+        appcontainer_sid
+        if isinstance(appcontainer_sid, ctypes.c_void_p)
+        else ctypes.c_void_p(appcontainer_sid)
+    )
+    if not sid_pointer.value or not IsValidSid(sid_pointer):
+        raise WindowsAclError("Invalid AppContainer SID")
+
+    descriptor_buffer = ctypes.create_string_buffer(snapshot.descriptor)
+    present = wintypes.BOOL()
+    original_dacl = ctypes.c_void_p()
+    defaulted = wintypes.BOOL()
+    if GetSecurityDescriptorDacl is None or not GetSecurityDescriptorDacl(
+        ctypes.cast(descriptor_buffer, ctypes.c_void_p),
+        ctypes.byref(present), ctypes.byref(original_dacl), ctypes.byref(defaulted),
+    ):
+        raise _api_error("GetSecurityDescriptorDacl")
+    if not present.value:
+        raise WindowsAclError("Snapshot DACL became absent")
+    if original_dacl.value and not IsValidAcl(original_dacl):
+        raise WindowsAclError("Snapshot DACL is invalid")
+
+    entry = EXPLICIT_ACCESS_W(
+        grfAccessPermissions=WORKSPACE_ACCESS_MASK,
+        grfAccessMode=GRANT_ACCESS,
+        grfInheritance=OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        Trustee=TRUSTEE_W(
+            pMultipleTrustee=None,
+            MultipleTrusteeOperation=NO_MULTIPLE_TRUSTEE,
+            TrusteeForm=TRUSTEE_IS_SID,
+            TrusteeType=TRUSTEE_IS_UNKNOWN,
+            ptstrName=sid_pointer,
+        ),
+    )
+    result = ctypes.c_void_p()
+    error = SetEntriesInAclW(1, ctypes.byref(entry), original_dacl, ctypes.byref(result))
+    if error != ERROR_SUCCESS:
+        raise _api_error("SetEntriesInAclW", int(error))
+    if not result.value:
+        raise WindowsAclError("SetEntriesInAclW returned a null ACL")
+    owned = OwnedAcl(result)
+    if not IsValidAcl(result):
+        try:
+            owned.release()
+        except Exception as cleanup_error:
+            raise WindowsAclError(
+                f"SetEntriesInAclW returned an invalid ACL; cleanup failed: {cleanup_error}"
+            ) from cleanup_error
+        raise WindowsAclError("SetEntriesInAclW returned an invalid ACL")
+    return owned
+
+
+def _validated_workspace(path: str | Path) -> Path:
+    candidate = Path(path)
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise WindowsAclError(f"Workspace cannot be resolved: {path}") from exc
+    if not resolved.is_dir() or resolved == Path(resolved.anchor):
+        raise WindowsAclError("Workspace must be a non-root directory")
+    if stat.S_ISLNK(os.stat(resolved, follow_symlinks=False).st_mode):
+        raise WindowsAclError("Reparse-point workspace is unsupported")
+    return resolved
+
+
+def _verify_expected_ace(
+    snapshot: SecurityDescriptorSnapshot,
+    appcontainer_sid: ctypes.c_void_p,
+    access_mask: int,
+    inheritance: int,
+) -> bool:
+    """Verify the grant marker through the ACL representation.
+
+    The full ACE walk is intentionally isolated here so it can be replaced by
+    native integration tests without changing mutation or ownership code.
+    """
+    if not snapshot.dacl.present or GetSecurityDescriptorDacl is None:
+        return False
+    buffer = ctypes.create_string_buffer(snapshot.descriptor)
+    present = wintypes.BOOL()
+    dacl = ctypes.c_void_p()
+    defaulted = wintypes.BOOL()
+    if not GetSecurityDescriptorDacl(
+        buffer, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
+    ):
+        return False
+    if not dacl.value or GetAclInformation is None or GetAce is None or EqualSid is None:
+        return False
+    info = ACL_SIZE_INFORMATION()
+    if not GetAclInformation(dacl, ctypes.byref(info), ctypes.sizeof(info), 2):
+        return False
+    for index in range(info.AceCount):
+        ace = ctypes.c_void_p()
+        if not GetAce(dacl, index, ctypes.byref(ace)) or not ace.value:
+            return False
+        raw = ctypes.string_at(ace, 8)
+        if raw[0] != 0:  # ACCESS_ALLOWED_ACE_TYPE
+            continue
+        flags = raw[1]
+        mask = int.from_bytes(raw[4:8], "little")
+        sid = ctypes.c_void_p(ace.value + 8)
+        if mask == access_mask and flags == inheritance and EqualSid(sid, appcontainer_sid):
+            return True
+    return False
+
+
+def grant_workspace_access(
+    workspace: str | Path, appcontainer_sid: ctypes.c_void_p | int
+) -> WorkspaceAclGrant:
+    """Apply and verify one AppContainer DACL grant on one canonical directory."""
+    _require_windows()
+    if SetNamedSecurityInfoW is None or IsValidSid is None:
+        raise WindowsAclError("Windows ACL application APIs are unavailable")
+    target = _validated_workspace(workspace)
+    sid = (
+        appcontainer_sid
+        if isinstance(appcontainer_sid, ctypes.c_void_p)
+        else ctypes.c_void_p(appcontainer_sid)
+    )
+    if not sid.value or not IsValidSid(sid):
+        raise WindowsAclError("Invalid AppContainer SID")
+
+    original = read_security_descriptor(target)
+    derived: OwnedAcl | None = None
+    try:
+        derived = construct_derived_acl(original, sid)
+        error = SetNamedSecurityInfoW(
+            str(target), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            None, None, derived.pointer, None,
+        )
+        if error != ERROR_SUCCESS:
+            raise WindowsAclError(
+                f"SetNamedSecurityInfoW failed (Win32 error {error})",
+                mutation_uncertain=True,
+            )
+    finally:
+        if derived is not None:
+            derived.release()
+
+    try:
+        applied = read_security_descriptor(target)
+        if not _verify_expected_ace(
+            applied, sid, WORKSPACE_ACCESS_MASK, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+        ):
+            raise WindowsAclError(
+                "Applied workspace ACL failed post-application verification",
+                mutation_uncertain=True,
+            )
+    except WindowsAclError:
+        raise
+    except Exception as exc:
+        raise WindowsAclError(
+            f"Unable to verify applied workspace ACL: {exc}", mutation_uncertain=True
+        ) from exc
+    return WorkspaceAclGrant(
+        workspace=target,
+        appcontainer_sid=sid,
+        original=original,
+        applied=applied,
+        access_mask=WORKSPACE_ACCESS_MASK,
+        inheritance=OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+    )
+
+
+def _snapshot_dacl(
+    snapshot: SecurityDescriptorSnapshot,
+) -> tuple[ctypes.Array[ctypes.c_char], ctypes.c_void_p]:
+    """Return a pointer into a temporary Python-owned descriptor buffer."""
+    buffer = ctypes.create_string_buffer(snapshot.descriptor)
+    present = wintypes.BOOL()
+    dacl = ctypes.c_void_p()
+    defaulted = wintypes.BOOL()
+    if GetSecurityDescriptorDacl is None or not GetSecurityDescriptorDacl(
+        buffer, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
+    ):
+        raise WindowsAclError("GetSecurityDescriptorDacl failed while restoring ACL")
+    if not present.value:
+        raise WindowsAclError("Original workspace descriptor has no DACL")
+    return buffer, dacl
+
+
+def restore_workspace_access(grant: WorkspaceAclGrant) -> None:
+    """Restore a grant's original DACL only if its applied state is unchanged."""
+    _require_windows()
+    if not isinstance(grant, WorkspaceAclGrant):
+        raise WindowsAclError("Invalid workspace ACL grant")
+    if grant.state == "restored":
+        return
+    if grant.state != "applied":
+        raise WindowsAclError(f"Workspace ACL grant is not restorable (state={grant.state})")
+    if SetNamedSecurityInfoW is None:
+        raise WindowsAclError("SetNamedSecurityInfoW is unavailable")
+
+    try:
+        current = read_security_descriptor(grant.workspace)
+    except Exception as exc:
+        grant.state = "failed"
+        grant.failure = f"Unable to read current workspace ACL: {exc}"
+        raise WindowsAclError(grant.failure) from exc
+    grant.unresolved_current = current
+    if current.descriptor != grant.applied.descriptor:
+        grant.state = "conflict"
+        grant.failure = "Workspace ACL changed concurrently; restoration refused"
+        raise WindowsAclError(grant.failure)
+
+    grant.state = "restoring"
+    try:
+        _original_buffer, original_dacl = _snapshot_dacl(grant.original)
+        error = SetNamedSecurityInfoW(
+            str(grant.workspace), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            None, None, original_dacl, None,
+        )
+        if error != ERROR_SUCCESS:
+            raise WindowsAclError(
+                f"SetNamedSecurityInfoW restoration failed (Win32 error {error})",
+                mutation_uncertain=True,
+            )
+        restored = read_security_descriptor(grant.workspace)
+        grant.unresolved_current = restored
+        if restored.descriptor != grant.original.descriptor:
+            raise WindowsAclError(
+                "Workspace ACL restoration failed post-application verification",
+                mutation_uncertain=True,
+            )
+        grant.state = "restored"
+        grant.failure = None
+    except Exception as exc:
+        grant.state = "failed"
+        grant.failure = str(exc)
+        if isinstance(exc, WindowsAclError):
+            raise
+        raise WindowsAclError(grant.failure, mutation_uncertain=True) from exc

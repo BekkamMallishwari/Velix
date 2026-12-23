@@ -11,6 +11,7 @@ from velix_agent.workspace.models import (
     SeedingFailedError,
     SeedLimitExceeded,
     SeedResult,
+    WorkspaceContext,
     WorkspaceDiff,
 )
 from velix_agent.workspace.reconciliation import (
@@ -37,6 +38,7 @@ __all__ = [
     "SeedingFailedError",
     "ShadowWorkspaceManager",
     "ShadowWorkspaceSession",
+    "WorkspaceContext",
     "WorkspaceDiff",
     "apply_changes",
     "compute_file_hash",

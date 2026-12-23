@@ -16,6 +16,7 @@ from velix_agent.workspace.models import (
     ApplyResult,
     SeedingFailedError,
     SeedResult,
+    WorkspaceContext,
     WorkspaceDiff,
 )
 from velix_agent.workspace.seeder import (
@@ -46,6 +47,10 @@ class ShadowWorkspaceManager:
         self.shadow_root: Path | None = None
         self.seed_result: SeedResult | None = None
         self.baseline_snapshot: dict[str, tuple[int, int, str]] = {}
+        self.workspace_context: WorkspaceContext | None = None
+
+    def bind_context(self, context: WorkspaceContext) -> None:
+        self.workspace_context = context
 
     def is_active(self) -> bool:
         """Return True if a shadow workspace is currently active."""
@@ -123,11 +128,15 @@ class ShadowWorkspaceManager:
             self.shadow_root = None
             self.seed_result = None
             self.baseline_snapshot.clear()
+            if self.workspace_context is not None:
+                self.workspace_context.invalidate()
             logger.info("Shadow workspace cleanly discarded.")
             return True
         self.shadow_root = None
         self.seed_result = None
         self.baseline_snapshot.clear()
+        if self.workspace_context is not None:
+            self.workspace_context.invalidate()
         return True
 
 

@@ -1,7 +1,7 @@
 """Gemini provider implementation."""
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import google.genai
 from google.genai import types
@@ -179,7 +179,7 @@ class GeminiProvider(Provider):
             try:
                 response = self.client.models.generate_content(
                     model=used_model,
-                    contents=gemini_messages,  # type: ignore[arg-type]
+                    contents=cast(Any, gemini_messages),
                     config=config,
                 )
                 break
@@ -207,7 +207,7 @@ class GeminiProvider(Provider):
                         try:
                             response = self.client.models.generate_content(
                                 model=used_model,
-                                contents=gemini_messages,  # type: ignore[arg-type]
+                                contents=cast(Any, gemini_messages),
                                 config=config,
                             )
                             break

@@ -5,13 +5,20 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from velix_agent.capabilities import CapabilityStatus
+
 if TYPE_CHECKING:
     from velix_agent.sandbox.policy import SandboxCapabilities
 
 from velix_agent.core.logging import get_logger
 from velix_agent.sandbox.backends.base import SandboxBackend
 from velix_agent.sandbox.policy import SandboxPolicy
-from velix_agent.sandbox.result import SandboxError, SandboxResult, UnsupportedPlatformError
+from velix_agent.sandbox.result import (
+    SandboxError,
+    SandboxExecutionError,
+    SandboxResult,
+    UnsupportedPlatformError,
+)
 
 logger = get_logger("sandbox.manager")
 
@@ -59,18 +66,18 @@ class SandboxManager:
 
         if self.backend is None:
             return SandboxCapabilities(
-                filesystem_isolation="NOT_AVAILABLE",
-                network_isolation="NOT_AVAILABLE",
-                cpu_limit="NOT_AVAILABLE",
-                memory_limit="NOT_AVAILABLE",
-                process_limit="NOT_AVAILABLE",
-                timeout="NOT_AVAILABLE",
-                output_limit="NOT_AVAILABLE",
-                secret_filtering="NOT_AVAILABLE",
-                disk_limit="NOT_AVAILABLE",
-                runtime_isolation="NOT_AVAILABLE",
-                observability="NOT_AVAILABLE",
-                security_hardening="NOT_AVAILABLE",
+                filesystem_isolation=CapabilityStatus.NOT_AVAILABLE,
+                network_isolation=CapabilityStatus.NOT_AVAILABLE,
+                cpu_limit=CapabilityStatus.NOT_AVAILABLE,
+                memory_limit=CapabilityStatus.NOT_AVAILABLE,
+                process_limit=CapabilityStatus.NOT_AVAILABLE,
+                timeout=CapabilityStatus.NOT_AVAILABLE,
+                output_limit=CapabilityStatus.NOT_AVAILABLE,
+                secret_filtering=CapabilityStatus.NOT_AVAILABLE,
+                disk_limit=CapabilityStatus.NOT_AVAILABLE,
+                runtime_isolation=CapabilityStatus.NOT_AVAILABLE,
+                observability=CapabilityStatus.NOT_AVAILABLE,
+                security_hardening=CapabilityStatus.NOT_AVAILABLE,
             )
         return self.backend.get_capabilities()
 
@@ -493,6 +500,7 @@ class SandboxManager:
         process_limit: int | None = None,
         cpu_limit: bool = False,
         max_output_size: int = 50_000,
+        cancellation: Any | None = None,
     ) -> SandboxResult:
         """Execute a command in the sandbox.
 
@@ -566,14 +574,66 @@ class SandboxManager:
         from velix_agent.sandbox.handle import ExecutionHandle, ExecutionState
 
         handle = ExecutionHandle(execution_id=execution_id, command=command)
-        self.registry.register(handle)
-        handle.transition_to_running()
-
         # We need to capture backend name for observability
         backend_name = self.backend.__class__.__name__
 
         start_time = time.monotonic()
+        registered = False
+        registration_failed = False
+        registration_cleanup_failed = False
+        backend_returned = False
+        backend_exception: BaseException | None = None
+        cleanup_diagnostics: dict[str, str] = {}
         try:
+            self.registry.register(handle)
+            registered = True
+            if cancellation is not None:
+                try:
+                    cancellation.register_execution(execution_id, self.cancel, self.registry.cancel)
+                except Exception:
+                    registration_failed = True
+                    # Registration callbacks may have recorded this ID before
+                    # raising.  Reconcile only this exact attempt; never clear
+                    # a newer execution owned by the context.
+                    try:
+                        cancellation.clear_execution(execution_id)
+                    except Exception as cleanup_error:
+                        registration_cleanup_failed = True
+                        cleanup_diagnostics["registration_context_cleanup"] = type(
+                            cleanup_error
+                        ).__name__
+                        cancellation.record_cleanup_error(
+                            "registration_context_cleanup", cleanup_error
+                        )
+                        if not cancellation.owns_execution(execution_id):
+                            restored = cancellation.restore_execution(
+                                execution_id, self.cancel, self.registry.cancel
+                            )
+                            if not restored:
+                                cancellation.mark_ownership_unresolved(
+                                    execution_id, cleanup_error
+                                )
+                        logger.exception("Failed to roll back cancellation registration.")
+                    if handle.state == ExecutionState.PENDING:
+                        handle.cancel()
+                    raise
+
+            # Registration and this state transition are the startup gate.  A
+            # cancellation winning here must never be followed by backend.execute.
+            if not handle.transition_to_running():
+                from velix_agent.sandbox.result import SandboxResult
+
+                result = SandboxResult(
+                    stdout="",
+                    stderr="Execution cancelled before starting.",
+                    exit_code=-2,
+                    command=command,
+                    execution_id=execution_id,
+                    cancelled=True,
+                )
+                handle.transition_to_terminal(ExecutionState.CANCELLED, result=result)
+                return result
+
             sig = inspect.signature(self.backend.execute)
             kwargs: dict[str, Any] = {"timeout": timeout}
             if "cancel_event" in sig.parameters:
@@ -582,6 +642,7 @@ class SandboxManager:
                 kwargs["execution_id"] = execution_id
 
             result = self.backend.execute(command, policy, **kwargs)
+            backend_returned = True
             duration = time.monotonic() - start_time
 
             result.execution_id = execution_id
@@ -615,8 +676,132 @@ class SandboxManager:
 
             return result
         except Exception as e:
-            handle.transition_to_terminal(ExecutionState.FAILED, error=e)
+            if handle.started_at is not None:
+                backend_exception = e
+            if registered:
+                handle.transition_to_terminal(ExecutionState.FAILED, error=e)
             raise
         finally:
-            self.registry.deregister(execution_id, force=True)
-            local_store.cleanup()
+            if registered and registration_failed and not registration_cleanup_failed:
+                # The backend was never started. Remove the terminal synthetic
+                # handle without touching a possibly newer context owner.
+                try:
+                    self.registry.deregister(execution_id)
+                except Exception:
+                    logger.exception("Failed to remove execution after registration failure.")
+                registered = False
+            if registered:
+                never_started_cancelled = (
+                    not backend_returned
+                    and handle.started_at is None
+                    and handle.state == ExecutionState.CANCELLED
+                )
+                termination_confirmable = (
+                    (never_started_cancelled or (backend_returned and handle.is_terminal))
+                    and not (
+                        cancellation is not None
+                        and (
+                            cancellation.diagnostics
+                            or (
+                                cancellation.is_cancelled()
+                                and not cancellation.signal_delivered
+                            )
+                        )
+                    )
+                )
+                cleanup_ready = termination_confirmable
+                ownership_cleared = cancellation is None
+                if cancellation is not None and cleanup_ready:
+                    try:
+                        cancellation.clear_execution(execution_id)
+                        ownership_cleared = not cancellation.owns_execution(execution_id)
+                    except Exception as cleanup_error:
+                        cleanup_ready = False
+                        cleanup_diagnostics["cancellation_context_cleanup"] = type(
+                            cleanup_error
+                        ).__name__
+                        cancellation.record_cleanup_error(
+                            "cancellation_context_cleanup", cleanup_error
+                        )
+                        if not cancellation.owns_execution(execution_id):
+                            restored = cancellation.restore_execution(
+                                execution_id, self.cancel, self.registry.cancel
+                            )
+                            if not restored:
+                                cancellation.mark_ownership_unresolved(
+                                    execution_id, cleanup_error
+                                )
+                        logger.exception("Failed to clear cancellation execution ownership.")
+                if cleanup_ready and ownership_cleared:
+                    try:
+                        self.registry.deregister(execution_id)
+                    except Exception as cleanup_error:
+                        cleanup_ready = False
+                        cleanup_diagnostics["execution_registry_cleanup"] = type(
+                            cleanup_error
+                        ).__name__
+                        if cancellation is not None:
+                            restored = cancellation.restore_execution(
+                                execution_id, self.cancel, self.registry.cancel
+                            )
+                            if not restored:
+                                cleanup_diagnostics["ownership_restore"] = "newer_execution_owned"
+                                cancellation.mark_ownership_unresolved(
+                                    execution_id, cleanup_error
+                                )
+                        logger.exception("Failed to deregister sandbox execution.")
+                if cleanup_ready and ownership_cleared:
+                    try:
+                        if cancellation is not None:
+                            lifecycle_snapshot = cancellation.termination_snapshot()
+                            self._before_termination_confirmation(execution_id)
+                            if not cancellation.confirm_termination_if_unchanged(
+                                execution_id, lifecycle_snapshot
+                            ):
+                                raise RuntimeError(
+                                    "Lifecycle changed before termination confirmation."
+                                )
+                    except Exception as cleanup_error:
+                        cleanup_ready = False
+                        cleanup_diagnostics["termination_confirmation"] = type(
+                            cleanup_error
+                        ).__name__
+                        if cancellation is not None:
+                            cancellation.record_cleanup_error(
+                                "termination_confirmation", cleanup_error
+                            )
+                            restored = cancellation.restore_execution(
+                                execution_id, self.cancel, self.registry.cancel
+                            )
+                            if not restored:
+                                cleanup_diagnostics["ownership_restore"] = "newer_execution_owned"
+                                cancellation.mark_ownership_unresolved(
+                                    execution_id, cleanup_error
+                                )
+                        try:
+                            self.registry.register(handle)
+                        except Exception as registry_error:
+                            cleanup_diagnostics["execution_registry_restore"] = type(
+                                registry_error
+                            ).__name__
+                        logger.exception("Failed to confirm sandbox termination.")
+                if not cleanup_ready:
+                    cleanup_diagnostics.setdefault(
+                        "execution_registry_cleanup", "termination_unconfirmed"
+                    )
+                    logger.error("Preserving sandbox execution because termination is unresolved.")
+            try:
+                local_store.cleanup()
+            except Exception as cleanup_error:
+                cleanup_diagnostics["secret_cleanup"] = type(cleanup_error).__name__
+                logger.exception("Failed to clean up per-execution secret store.")
+            if 'result' in locals() and result is not None and cleanup_diagnostics:
+                result.diagnostics.update(cleanup_diagnostics)
+                result.lifecycle_cleanup_failed = True
+            if backend_exception is not None and cleanup_diagnostics:
+                raise SandboxExecutionError(
+                    backend_exception, cleanup_diagnostics, execution_id
+                ) from backend_exception
+
+    def _before_termination_confirmation(self, _execution_id: str) -> None:
+        """Synchronization seam immediately before lifecycle confirmation."""

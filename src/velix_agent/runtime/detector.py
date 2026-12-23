@@ -1,3 +1,4 @@
+import contextlib
 import shutil
 from pathlib import Path
 
@@ -14,13 +15,19 @@ class RuntimeDetector:
     ) -> str | None:
         """Safely run a version command using the sandbox."""
         try:
-            # We don't want strict isolation for host detection if we need to run system binaries
-            # But we must prevent unbounded output and timeouts
+            # We don't want strict isolation for host detection if we need to run system binaries.
+            # But we must prevent unbounded output and timeouts.
+            # Only allow network if the sandbox backend does not support network isolation.
+            allow_net = False
+            with contextlib.suppress(Exception):
+                allow_net = self.sandbox.get_capabilities().network_isolation == "UNSUPPORTED"
+
             res = self.sandbox.execute(
                 command=[executable, *cmd_args],
                 workspace_root=workspace_root,
                 timeout=5,
                 mode="DEVELOPMENT",  # Use DEVELOPMENT to allow reading system binaries easily
+                allow_network=allow_net,
             )
             if res.exit_code == 0:
                 out = res.stdout.strip()

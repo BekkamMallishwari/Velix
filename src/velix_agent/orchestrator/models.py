@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from velix_agent.analysis.models import AnalysisResult
+from velix_agent.orchestrator.verification import VerificationResult
 
 
 class OrchestratorState(StrEnum):
@@ -17,6 +18,8 @@ class OrchestratorState(StrEnum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
+    CANCELLING = "CANCELLING"
+    CANCELLATION_FAILED = "CANCELLATION_FAILED"
 
 
 @dataclass
@@ -33,6 +36,7 @@ class StepExecutionResult:
     output_context: str = ""
     error: str | None = None
     tool_call_count: int = 0
+    verification: VerificationResult | None = None
 
 
 @dataclass

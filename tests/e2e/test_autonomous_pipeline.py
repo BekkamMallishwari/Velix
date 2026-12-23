@@ -46,6 +46,7 @@ def test_e2e_autonomous_pipeline(
                 "title": "Do the thing",
                 "description": "Test doing the thing",
                 "dependencies": [],
+                "success_criteria": ["file exists: success.txt"],
             }
         ]
     })

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from velix_agent.core.application import AutonomousCodingLoop
     from velix_agent.planning.planner import TaskPlanner
+    from velix_agent.workspace.models import WorkspaceContext
     from velix_agent.workspace.session import ShadowWorkspaceManager
 
 from rich.console import Console
@@ -42,6 +43,7 @@ class Runtime:
     planner: TaskPlanner = field(init=False)
     app_loop: AutonomousCodingLoop = field(init=False)
     shadow_manager: ShadowWorkspaceManager = field(init=False)
+    workspace_context: WorkspaceContext = field(init=False)
 
     def __post_init__(self) -> None:
         if self.workspace_root is None:
@@ -59,6 +61,14 @@ class Runtime:
         )
         if self.config.use_shadow_workspace:
             workspace_root = self.shadow_manager.create_shadow()
+
+        from velix_agent.workspace.models import WorkspaceContext
+        self.workspace_context = WorkspaceContext(
+            original_root=self.workspace_root,
+            active_root=workspace_root,
+            lifecycle="active" if self.config.use_shadow_workspace else "host",
+        )
+        self.shadow_manager.bind_context(self.workspace_context)
 
         from velix_agent.providers.factory import get_provider
         from velix_agent.sandbox.manager import SandboxManager
@@ -121,6 +131,7 @@ class Runtime:
             memory_manager=memory_manager,
             runtime_manager=runtime_manager,
             sandbox_manager=sandbox,
+            workspace_context=self.workspace_context,
         )
 
         self.app_loop = AutonomousCodingLoop(

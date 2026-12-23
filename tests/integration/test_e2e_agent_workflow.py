@@ -61,6 +61,12 @@ def test_complete_e2e_agent_workflow_permitted_command(tmp_path: Path) -> None:
     # 1. Initialize configuration and sandbox
     config = VelixConfig(use_shadow_workspace=False)
     sandbox_mgr = SandboxManager()
+    caps = sandbox_mgr.get_capabilities()
+    if caps.filesystem_isolation != "SUPPORTED":
+        pytest.skip(
+            "requires verified filesystem-isolated sandbox execution; "
+            f"backend reports {caps.filesystem_isolation}"
+        )
 
     # Register tools
     registry = ToolRegistry()

@@ -16,6 +16,7 @@ if sys.platform != "darwin":
     pytest.skip("macOS-specific sandbox tests require Darwin", allow_module_level=True)
 
 from velix_agent.sandbox.backends.macos import MacOSSandboxBackend
+from velix_agent.sandbox.manager import SandboxManager
 from velix_agent.sandbox.policy import SandboxPolicy
 from velix_agent.sandbox.result import SandboxResult
 
@@ -24,6 +25,11 @@ from velix_agent.sandbox.result import SandboxResult
 def macos_backend() -> MacOSSandboxBackend:
     if platform.system() != "Darwin" or not shutil.which("sandbox-exec"):
         pytest.skip("macOS sandbox-exec not available")
+    capabilities = SandboxManager().get_capabilities()
+    if capabilities.filesystem_isolation != "SUPPORTED":
+        pytest.skip("Generated Seatbelt filesystem isolation is unavailable")
+    if capabilities.network_isolation != "SUPPORTED":
+        pytest.skip("Generated Seatbelt network isolation is unavailable")
     return MacOSSandboxBackend()
 
 
@@ -664,6 +670,11 @@ def test_macos_sandbox_manager_cancel_integration(tmp_path: Path) -> None:
     from velix_agent.sandbox.manager import SandboxManager
 
     manager = SandboxManager()
+    capabilities = manager.get_capabilities()
+    if capabilities.filesystem_isolation != "SUPPORTED":
+        pytest.skip("Generated Seatbelt filesystem isolation is unavailable")
+    if capabilities.network_isolation != "SUPPORTED":
+        pytest.skip("Generated Seatbelt network isolation is unavailable")
     policy_ws = tmp_path / "ws"
     policy_ws.mkdir()
 

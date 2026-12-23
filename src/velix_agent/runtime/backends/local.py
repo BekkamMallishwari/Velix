@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from velix_agent.capabilities import CapabilityStatus
 from velix_agent.runtime.backends.base import RuntimeBackend
 from velix_agent.runtime.detector import RuntimeDetector
 from velix_agent.runtime.models import RuntimeCapability, RuntimeInfo, RuntimeStatus
@@ -13,11 +14,11 @@ class LocalRuntimeBackend(RuntimeBackend):
     @classmethod
     def get_capabilities(cls) -> dict[str, RuntimeCapability]:
         return {
-            "Python": RuntimeCapability(detection="SUPPORTED"),
-            "Node.js": RuntimeCapability(detection="SUPPORTED"),
-            "Java": RuntimeCapability(detection="SUPPORTED"),
-            "Go": RuntimeCapability(detection="SUPPORTED"),
-            "Rust": RuntimeCapability(detection="SUPPORTED"),
+            "Python": RuntimeCapability(detection=CapabilityStatus.SUPPORTED),
+            "Node.js": RuntimeCapability(detection=CapabilityStatus.SUPPORTED),
+            "Java": RuntimeCapability(detection=CapabilityStatus.SUPPORTED),
+            "Go": RuntimeCapability(detection=CapabilityStatus.SUPPORTED),
+            "Rust": RuntimeCapability(detection=CapabilityStatus.SUPPORTED),
         }
 
     def detect_all(self, workspace_root: Path) -> dict[str, RuntimeInfo]:
