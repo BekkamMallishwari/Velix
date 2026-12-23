@@ -197,6 +197,51 @@ def test_appcontainer_cleanup_success_releases_sid_and_profile(
     delete.assert_called_once_with("profile")
 
 
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        ("same", "same", acl.DescriptorComparison.EQUAL),
+        ("same", "different", acl.DescriptorComparison.DIFFERENT),
+        (None, "same", acl.DescriptorComparison.UNABLE_TO_COMPARE),
+    ],
+)
+def test_semantic_descriptor_comparison_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+    left: object,
+    right: object,
+    expected: acl.DescriptorComparison,
+) -> None:
+    monkeypatch.setattr(acl, "_semantic_descriptor", lambda snapshot: snapshot)
+    assert acl.compare_security_descriptors(left, right) == expected
+
+
+def test_semantic_difference_reports_ace_count_without_raising(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    semantic = {
+        "left": (True, False, 0x0004, (b"first",)),
+        "right": (True, False, 0x0004, (b"first", b"second")),
+    }
+    monkeypatch.setattr(acl, "_semantic_descriptor", semantic.__getitem__)
+
+    diagnostic = acl._describe_semantic_difference("left", "right")
+
+    assert "ACE count 1 != 2" in diagnostic
+
+
+@pytest.mark.parametrize("presence", [False, True])
+def test_dacl_control_mask_ignores_serialization_and_unrelated_flags(presence: bool) -> None:
+    irrelevant = 0x8000 | 0x0010 | 0x0020  # self-relative, SACL flags
+    base = 0x0004 | (0x0008 if presence else 0)
+    assert acl._dacl_control_flags(base) == acl._dacl_control_flags(base | irrelevant)
+
+
+def test_dacl_control_mask_preserves_meaningful_flags() -> None:
+    for flag in (0x0004, 0x0008, 0x0100, 0x0400, 0x1000):
+        assert acl.DACL_CONTROL_MASK & flag
+        assert acl._dacl_control_flags(0) != acl._dacl_control_flags(flag)
+
+
 def test_grant_applies_only_dacl_to_canonical_workspace(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -256,6 +301,9 @@ def test_restore_is_idempotent_after_exact_match(tmp_path, monkeypatch: pytest.M
     _windows(monkeypatch)
     grant = _grant(tmp_path)
     monkeypatch.setattr(acl, "read_security_descriptor", lambda _: grant.applied)
+    monkeypatch.setattr(
+        acl, "compare_security_descriptors", lambda *_: acl.DescriptorComparison.EQUAL
+    )
     monkeypatch.setattr(acl, "SetNamedSecurityInfoW", MagicMock(return_value=0))
     monkeypatch.setattr(acl, "GetSecurityDescriptorDacl", _present_dacl)
 
@@ -271,6 +319,9 @@ def test_restore_refuses_concurrent_acl_change(tmp_path, monkeypatch: pytest.Mon
     changed = _snapshot()
     changed = acl.SecurityDescriptorSnapshot(b"changed", changed.dacl)
     monkeypatch.setattr(acl, "read_security_descriptor", lambda _: changed)
+    monkeypatch.setattr(
+        acl, "compare_security_descriptors", lambda *_: acl.DescriptorComparison.DIFFERENT
+    )
     apply = MagicMock()
     monkeypatch.setattr(acl, "SetNamedSecurityInfoW", apply)
     with pytest.raises(acl.WindowsAclError, match="changed concurrently"):
