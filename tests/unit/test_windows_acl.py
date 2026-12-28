@@ -1,9 +1,13 @@
 import ctypes
+import inspect
+import stat
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 import tests.native.test_windows_acl as native_acl_tests
+import tests.native.test_windows_acl_restoration_experiment as restoration_experiment
 import velix_agent.sandbox.backends.windows_acl as acl
 
 
@@ -97,6 +101,186 @@ def test_native_failure_does_not_call_localfree(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(acl.WindowsAclError, match="Win32 error 5"):
         acl.read_security_descriptor("C:\\workspace")
     free.assert_not_called()
+
+
+def test_validated_workspace_reports_invalid_file_attributes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _windows(monkeypatch)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(acl, "GetFileAttributesW", lambda _: acl.INVALID_FILE_ATTRIBUTES)
+
+    with pytest.raises(acl.WindowsAclError, match=r"attributes=0xFFFFFFFF") as error:
+        acl._validated_workspace(workspace)
+
+    assert str(workspace) in str(error.value)
+
+
+def test_validated_workspace_reads_attributes_before_symlink_rejection(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _windows(monkeypatch)
+    workspace = tmp_path / "link"
+    calls: list[str] = []
+    monkeypatch.setattr(acl.os, "lstat", lambda _: type("Stat", (), {"st_mode": stat.S_IFLNK})())
+
+    def get_attributes(path: str) -> int:
+        calls.append(path)
+        return 0x400
+
+    monkeypatch.setattr(acl, "GetFileAttributesW", get_attributes)
+
+    with pytest.raises(acl.WindowsAclError, match=r"attributes=0x00000400"):
+        acl._validated_workspace(workspace)
+
+    assert calls == [str(workspace)]
+
+
+def test_validated_workspace_accepts_normal_directory(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _windows(monkeypatch)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(acl, "GetFileAttributesW", lambda _: 0)
+
+    assert acl._validated_workspace(workspace) == workspace.resolve()
+
+
+def test_grant_tracker_depends_on_appcontainer_fixture() -> None:
+    assert "appcontainer" in inspect.signature(native_acl_tests.grant_tracker).parameters
+
+
+def _tracked_grant(tmp_path, name: str, state: str) -> acl.WorkspaceAclGrant:
+    workspace = tmp_path / name
+    workspace.mkdir()
+    snapshot = _snapshot()
+    return acl.WorkspaceAclGrant(
+        workspace, ctypes.c_void_p(123), snapshot, snapshot, 1, 3, state=state
+    )
+
+
+def test_grant_cleanup_success_restores_in_reverse_order_and_allows_profile_cleanup(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grants = [
+        _tracked_grant(tmp_path, "first", "applied"),
+        _tracked_grant(tmp_path, "second", "applied"),
+    ]
+    order: list[Path] = []
+
+    def restore(grant: acl.WorkspaceAclGrant) -> None:
+        order.append(grant.workspace)
+        grant.state = "restored"
+
+    monkeypatch.setattr(acl, "restore_workspace_access", restore)
+    state = native_acl_tests.GrantCleanupState()
+    failures, unresolved = native_acl_tests.finalize_grants(grants, state)
+
+    assert order == [grants[1].workspace, grants[0].workspace]
+    assert not failures and not unresolved
+    assert state.grant_cleanup_completed is True
+    assert state.profile_cleanup_safe is True
+
+    free = MagicMock(return_value=0)
+    delete = MagicMock(return_value=0)
+    monkeypatch.setattr(native_acl_tests.windows, "FreeSid", free)
+    monkeypatch.setattr(native_acl_tests.windows, "DeleteAppContainerProfile", delete)
+    native_acl_tests.cleanup_appcontainer_resources("profile", ctypes.c_void_p(123), state)
+    free.assert_called_once()
+    delete.assert_called_once_with("profile")
+
+
+def test_unresolved_grant_prevents_profile_and_sid_cleanup(tmp_path, monkeypatch) -> None:
+    grant = _tracked_grant(tmp_path, "workspace", "applied")
+    grant.failure = "restore failed"
+    monkeypatch.setattr(
+        acl, "restore_workspace_access", lambda _: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    state = native_acl_tests.GrantCleanupState()
+    failures, unresolved = native_acl_tests.finalize_grants([grant], state)
+    assert failures and unresolved
+    assert state.grant_cleanup_completed is False
+    assert state.profile_cleanup_safe is False
+    assert str(grant.workspace) in "\n".join(state.unresolved_grants)
+    assert "failed" in "\n".join(state.unresolved_grants)
+    assert "restore failed" in "\n".join(state.unresolved_grants)
+
+    free = MagicMock()
+    delete = MagicMock()
+    monkeypatch.setattr(native_acl_tests.windows, "FreeSid", free)
+    monkeypatch.setattr(native_acl_tests.windows, "DeleteAppContainerProfile", delete)
+    with pytest.raises(RuntimeError, match=r"restore failed"):
+        native_acl_tests.cleanup_appcontainer_resources("profile", ctypes.c_void_p(123), state)
+    free.assert_not_called()
+    delete.assert_not_called()
+
+
+def test_restore_exception_keeps_cleanup_unsafe_after_state_becomes_restored(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant = _tracked_grant(tmp_path, "workspace-after-restore", "applied")
+
+    def restore_then_raise(restoring_grant: acl.WorkspaceAclGrant) -> None:
+        restoring_grant.state = "restored"
+        raise RuntimeError("post-restore failure")
+
+    monkeypatch.setattr(acl, "restore_workspace_access", restore_then_raise)
+    state = native_acl_tests.GrantCleanupState()
+    failures, unresolved = native_acl_tests.finalize_grants([grant], state)
+
+    assert grant.state == "restored"
+    assert not unresolved
+    assert failures
+    assert "post-restore failure" in "\n".join(state.unresolved_grants)
+    assert state.grant_cleanup_completed is False
+    assert state.profile_cleanup_safe is False
+
+    free = MagicMock()
+    delete = MagicMock()
+    monkeypatch.setattr(native_acl_tests.windows, "FreeSid", free)
+    monkeypatch.setattr(native_acl_tests.windows, "DeleteAppContainerProfile", delete)
+    with pytest.raises(RuntimeError, match="post-restore failure"):
+        native_acl_tests.cleanup_appcontainer_resources(
+            "profile-after-restore", ctypes.c_void_p(789), state
+        )
+    free.assert_not_called()
+    delete.assert_not_called()
+
+
+def test_profile_cleanup_refuses_before_tracker_completion(monkeypatch) -> None:
+    state = native_acl_tests.GrantCleanupState()
+    free = MagicMock()
+    delete = MagicMock()
+    monkeypatch.setattr(native_acl_tests.windows, "FreeSid", free)
+    monkeypatch.setattr(native_acl_tests.windows, "DeleteAppContainerProfile", delete)
+
+    with pytest.raises(RuntimeError, match="not explicitly completed"):
+        native_acl_tests.cleanup_appcontainer_resources("profile", ctypes.c_void_p(123), state)
+    free.assert_not_called()
+    delete.assert_not_called()
+
+
+def test_secondary_profile_cleanup_is_not_attempted_after_restore_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    free = MagicMock()
+    delete = MagicMock()
+    monkeypatch.setattr(native_acl_tests.windows, "FreeSid", free)
+    monkeypatch.setattr(native_acl_tests.windows, "DeleteAppContainerProfile", delete)
+    restoration_failure = RuntimeError("secondary ACL restoration failed")
+
+    with pytest.raises(pytest.fail.Exception, match="secondary ACL restoration failed"):
+        native_acl_tests.finalize_secondary_profile_cleanup(
+            "secondary-profile",
+            ctypes.c_void_p(456),
+            restoration_confirmed=False,
+            restoration_failure=restoration_failure,
+        )
+
+    free.assert_not_called()
+    delete.assert_not_called()
 
 
 def _snapshot(present: bool = True) -> acl.SecurityDescriptorSnapshot:
@@ -240,6 +424,111 @@ def test_dacl_control_mask_preserves_meaningful_flags() -> None:
     for flag in (0x0004, 0x0008, 0x0100, 0x0400, 0x1000):
         assert acl.DACL_CONTROL_MASK & flag
         assert acl._dacl_control_flags(0) != acl._dacl_control_flags(flag)
+
+
+def test_restoration_xfail_requires_only_auto_inherited_difference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = object()
+    final = object()
+    semantic = {
+        original: (True, False, 0x0004, (b"ace-a", b"ace-b")),
+        final: (True, False, 0x0004 | 0x0400, (b"ace-a", b"ace-b")),
+    }
+    monkeypatch.setattr(acl, "_semantic_descriptor", semantic.__getitem__)
+    monkeypatch.setattr(
+        restoration_experiment, "_control_flags", lambda snapshot: semantic[snapshot][2]
+    )
+    baseline = (False, original, final)
+    strategies = {
+        name: (False, original, final)
+        for name in (
+            "dacl_only",
+            "original_protection",
+            "explicit_protected",
+            "explicit_unprotected",
+        )
+    }
+    assert restoration_experiment._all_unresolved_are_auto_inherited_only(baseline, strategies)
+
+
+@pytest.mark.parametrize(
+    "final_semantic",
+    [
+        (True, False, 0x0004 | 0x0400 | 0x1000, (b"ace-a", b"ace-b")),
+        (True, False, 0x0004 | 0x0400, (b"ace-a", b"different")),
+        (True, False, 0x0004 | 0x0400, (b"ace-b", b"ace-a")),
+        (False, False, 0x0004 | 0x0400, (b"ace-a", b"ace-b")),
+        (True, True, 0x0004 | 0x0400, (b"ace-a", b"ace-b")),
+    ],
+    ids=["other-control-flag", "ace-contents", "ace-order", "presence", "defaulted"],
+)
+def test_restoration_xfail_rejects_any_other_difference(
+    monkeypatch: pytest.MonkeyPatch, final_semantic: tuple[bool, bool, int, tuple[bytes, ...]]
+) -> None:
+    original = object()
+    final = object()
+    semantic = {
+        original: (True, False, 0x0004, (b"ace-a", b"ace-b")),
+        final: final_semantic,
+    }
+    monkeypatch.setattr(acl, "_semantic_descriptor", semantic.__getitem__)
+    monkeypatch.setattr(
+        restoration_experiment,
+        "_control_flags",
+        lambda snapshot: acl._semantic_descriptor(snapshot)[2],
+    )
+    baseline = (False, original, final)
+    strategies = {"dacl_only": (False, original, final)}
+    assert not restoration_experiment._all_unresolved_are_auto_inherited_only(baseline, strategies)
+
+
+def test_restoration_xfail_rejects_missing_or_different_strategy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = object()
+    final = object()
+    semantic = {
+        original: (True, False, 0x0004, (b"ace",)),
+        final: (True, False, 0x0404, (b"ace",)),
+    }
+    monkeypatch.setattr(acl, "_semantic_descriptor", semantic.__getitem__)
+    monkeypatch.setattr(
+        restoration_experiment,
+        "_control_flags",
+        lambda snapshot: semantic[snapshot][2],
+    )
+    baseline = (False, original, final)
+    complete = {
+        name: (False, original, final)
+        for name in (
+            "dacl_only",
+            "original_protection",
+            "explicit_protected",
+            "explicit_unprotected",
+        )
+    }
+    assert restoration_experiment._all_unresolved_are_auto_inherited_only(
+        baseline, complete
+    )
+    assert not restoration_experiment._all_unresolved_are_auto_inherited_only(
+        baseline, {name: complete[name] for name in tuple(complete)[:-1]}
+    )
+    assert not restoration_experiment._all_unresolved_are_auto_inherited_only(
+        baseline, {name: complete[name] for name in tuple(complete)[:2]}
+    )
+    incomplete = dict(complete)
+    incomplete["explicit_protected"] = None
+    different = object()
+    semantic[different] = (True, False, 0x0004, (b"changed",))
+    assert not restoration_experiment._all_unresolved_are_auto_inherited_only(
+        baseline, incomplete
+    )
+    different_result = dict(complete)
+    different_result["explicit_protected"] = (False, original, different)
+    assert not restoration_experiment._all_unresolved_are_auto_inherited_only(
+        baseline, different_result
+    )
 
 
 def test_grant_applies_only_dacl_to_canonical_workspace(

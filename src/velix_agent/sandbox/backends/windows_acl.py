@@ -415,20 +415,24 @@ def _validated_workspace(path: str | Path) -> Path:
         raw_stat = os.lstat(candidate)
     except OSError as exc:
         raise WindowsAclError(f"Workspace cannot be inspected: {path}") from exc
-    if stat.S_ISLNK(raw_stat.st_mode):
-        raise WindowsAclError("Reparse-point workspace is unsupported")
+    attributes = None
     if GetFileAttributesW is not None:
         attributes = int(GetFileAttributesW(str(candidate)))
         if attributes == INVALID_FILE_ATTRIBUTES:
             raise WindowsAclError(
-                f"Workspace attributes could not be read for {candidate} "
+                f"Workspace attributes could not be read for {path} "
                 f"(attributes=0x{attributes:08X})"
             )
-        if attributes & FILE_ATTRIBUTE_REPARSE_POINT:
-            raise WindowsAclError(
-                f"Reparse-point workspace is unsupported: {candidate} "
-                f"(attributes=0x{attributes:08X})"
-            )
+    if stat.S_ISLNK(raw_stat.st_mode) or (
+        attributes is not None and attributes & FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        rendered_attributes = (
+            f"0x{attributes:08X}" if attributes is not None else "unavailable"
+        )
+        raise WindowsAclError(
+            f"Reparse-point workspace is unsupported: {path} "
+            f"(attributes={rendered_attributes})"
+        )
     try:
         resolved = candidate.resolve(strict=True)
     except OSError as exc:
