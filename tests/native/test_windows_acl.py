@@ -133,7 +133,7 @@ def test_native_concurrent_acl_change_is_not_overwritten(
     _, sid = appcontainer
     before = acl.read_security_descriptor(native_workspace)
     grant = grant_tracker(acl.grant_workspace_access(native_workspace, sid))
-    second_name = f"VelixAgent.NativeAcl.Concurrent.{uuid.uuid4()}"
+    second_name = f"VelixAgent.Acl2.{uuid.uuid4().hex}"
     second_sid = ctypes.c_void_p()
     hr = windows.CreateAppContainerProfile(
         second_name,
@@ -244,9 +244,13 @@ def test_native_reparse_point_workspace_is_rejected(tmp_path: Path, appcontainer
     try:
         link.symlink_to(target, target_is_directory=True)
     except OSError as exc:
-        pytest.skip(f"Symlink creation unavailable: {exc}")
-    with pytest.raises(acl.WindowsAclError, match="Reparse-point"):
+        pytest.fail(f"Native symlink creation failed; reparse rejection was not tested: {exc}")
+    assert acl.GetFileAttributesW is not None
+    link_attributes = int(acl.GetFileAttributesW(str(link)))
+    with pytest.raises(acl.WindowsAclError, match="Reparse-point") as link_error:
         acl.grant_workspace_access(link, sid)
+    assert str(link) in str(link_error.value)
+    assert f"attributes=0x{link_attributes:08X}" in str(link_error.value)
     junction = tmp_path / "junction"
     result = subprocess.run(
         ["cmd.exe", "/c", "mklink", "/J", str(junction), str(target)],
@@ -255,10 +259,16 @@ def test_native_reparse_point_workspace_is_rejected(tmp_path: Path, appcontainer
         check=False,
     )
     if result.returncode != 0:
-        pytest.skip(f"Directory junction creation unavailable: {result.stdout} {result.stderr}")
+        pytest.fail(
+            "Native directory junction creation failed; reparse rejection was not tested: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
     try:
-        with pytest.raises(acl.WindowsAclError, match="Reparse-point"):
+        junction_attributes = int(acl.GetFileAttributesW(str(junction)))
+        with pytest.raises(acl.WindowsAclError, match="Reparse-point") as junction_error:
             acl.grant_workspace_access(junction, sid)
+        assert str(junction) in str(junction_error.value)
+        assert f"attributes=0x{junction_attributes:08X}" in str(junction_error.value)
     finally:
         junction.rmdir()
 

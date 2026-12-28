@@ -12,7 +12,9 @@ import platform
 import stat
 from ctypes import wintypes
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
+from typing import cast
 
 
 class WindowsAclError(RuntimeError):
@@ -21,6 +23,12 @@ class WindowsAclError(RuntimeError):
     def __init__(self, message: str, *, mutation_uncertain: bool = False) -> None:
         super().__init__(message)
         self.mutation_uncertain = mutation_uncertain
+
+
+class DescriptorComparison(StrEnum):
+    EQUAL = "equal"
+    DIFFERENT = "different"
+    UNABLE_TO_COMPARE = "unable_to_compare"
 
 
 SE_FILE_OBJECT = 1
@@ -32,6 +40,13 @@ TRUSTEE_IS_UNKNOWN = 1
 NO_MULTIPLE_TRUSTEE = 0
 OBJECT_INHERIT_ACE = 0x1
 CONTAINER_INHERIT_ACE = 0x2
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+ERROR_FILE_NOT_FOUND = 2
+# SE_DACL_PRESENT, SE_DACL_DEFAULTED, SE_DACL_AUTO_INHERIT_REQ,
+# SE_DACL_AUTO_INHERITED, and SE_DACL_PROTECTED.  SE_SELF_RELATIVE and
+# unrelated SACL/owner/group control flags are intentionally excluded.
+DACL_CONTROL_MASK = 0x0004 | 0x0008 | 0x0100 | 0x0400 | 0x1000
 
 # Deliberately explicit workspace rights.  These omit WRITE_DAC, WRITE_OWNER,
 # ACCESS_SYSTEM_SECURITY, and all privilege-related rights.
@@ -135,6 +150,18 @@ class WorkspaceAclGrant:
     unresolved_current: SecurityDescriptorSnapshot | None = None
     failure: str | None = None
 
+    def acknowledge_external_restoration(
+        self, current: SecurityDescriptorSnapshot
+    ) -> None:
+        """Resolve a stale grant only after an independently verified restore."""
+        if self.state != "conflict":
+            raise WindowsAclError("Only a conflicted grant can be externally resolved")
+        if compare_security_descriptors(current, self.original) != DescriptorComparison.EQUAL:
+            raise WindowsAclError("External restoration does not match the original DACL")
+        self.unresolved_current = current
+        self.state = "restored"
+        self.failure = None
+
 
 if platform.system() == "Windows":
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
@@ -169,6 +196,11 @@ if platform.system() == "Windows":
     GetSecurityDescriptorLength = _advapi32.GetSecurityDescriptorLength
     GetSecurityDescriptorLength.restype = wintypes.DWORD
     GetSecurityDescriptorLength.argtypes = [ctypes.c_void_p]
+    GetSecurityDescriptorControl = _advapi32.GetSecurityDescriptorControl
+    GetSecurityDescriptorControl.restype = wintypes.BOOL
+    GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)
+    ]
 
     IsValidAcl = _advapi32.IsValidAcl
     IsValidAcl.restype = wintypes.BOOL
@@ -205,11 +237,15 @@ if platform.system() == "Windows":
     LocalFree = _kernel32.LocalFree
     LocalFree.restype = ctypes.c_void_p
     LocalFree.argtypes = [ctypes.c_void_p]
+    GetFileAttributesW = _kernel32.GetFileAttributesW
+    GetFileAttributesW.restype = wintypes.DWORD
+    GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
 else:
     GetNamedSecurityInfoW = None
     GetSecurityDescriptorDacl = None
     IsValidSecurityDescriptor = None
     GetSecurityDescriptorLength = None
+    GetSecurityDescriptorControl = None
     IsValidAcl = None
     GetAclInformation = None
     GetAce = None
@@ -218,6 +254,7 @@ else:
     SetEntriesInAclW = None
     SetNamedSecurityInfoW = None
     LocalFree = None
+    GetFileAttributesW = None
 
 
 def _last_error() -> int:
@@ -232,6 +269,10 @@ def _require_windows() -> None:
 def _api_error(operation: str, code: int | None = None) -> WindowsAclError:
     error = _last_error() if code is None else code
     return WindowsAclError(f"{operation} failed (Win32 error {error})")
+
+
+def _dacl_control_flags(control: int) -> int:
+    return control & DACL_CONTROL_MASK
 
 
 def get_security_descriptor_dacl(descriptor: ctypes.c_void_p) -> DaclState:
@@ -371,14 +412,127 @@ def construct_derived_acl(
 def _validated_workspace(path: str | Path) -> Path:
     candidate = Path(path)
     try:
+        raw_stat = os.lstat(candidate)
+    except OSError as exc:
+        raise WindowsAclError(f"Workspace cannot be inspected: {path}") from exc
+    if stat.S_ISLNK(raw_stat.st_mode):
+        raise WindowsAclError("Reparse-point workspace is unsupported")
+    if GetFileAttributesW is not None:
+        attributes = int(GetFileAttributesW(str(candidate)))
+        if attributes == INVALID_FILE_ATTRIBUTES:
+            raise WindowsAclError(
+                f"Workspace attributes could not be read for {candidate} "
+                f"(attributes=0x{attributes:08X})"
+            )
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise WindowsAclError(
+                f"Reparse-point workspace is unsupported: {candidate} "
+                f"(attributes=0x{attributes:08X})"
+            )
+    try:
         resolved = candidate.resolve(strict=True)
     except OSError as exc:
         raise WindowsAclError(f"Workspace cannot be resolved: {path}") from exc
     if not resolved.is_dir() or resolved == Path(resolved.anchor):
         raise WindowsAclError("Workspace must be a non-root directory")
-    if stat.S_ISLNK(os.stat(resolved, follow_symlinks=False).st_mode):
-        raise WindowsAclError("Reparse-point workspace is unsupported")
     return resolved
+
+
+def _semantic_descriptor(snapshot: SecurityDescriptorSnapshot) -> object | None:
+    """Return DACL semantics, not complete security-descriptor equivalence.
+
+    The result preserves DACL presence/defaulting, DACL protection/inheritance
+    control flags, and complete ACE bytes in their original order. Serialization
+    details such as SE_SELF_RELATIVE and owner/group/SACL data are excluded.
+    ``None`` means the native semantic inspection could not be completed.
+    """
+    if GetSecurityDescriptorDacl is None or GetAclInformation is None or GetAce is None:
+        return None
+    buffer = ctypes.create_string_buffer(snapshot.descriptor)
+    present = wintypes.BOOL()
+    dacl = ctypes.c_void_p()
+    defaulted = wintypes.BOOL()
+    if not GetSecurityDescriptorDacl(
+        buffer, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
+    ):
+        return None
+    control = wintypes.WORD()
+    revision = wintypes.DWORD()
+    if GetSecurityDescriptorControl is None or not GetSecurityDescriptorControl(
+        buffer, ctypes.byref(control), ctypes.byref(revision)
+    ):
+        return None
+    dacl_control = _dacl_control_flags(int(control.value))
+    if not present.value:
+        return (False, bool(defaulted.value), dacl_control, ())
+    if not dacl.value:
+        return (True, bool(defaulted.value), dacl_control, ())
+    info = ACL_SIZE_INFORMATION()
+    if not GetAclInformation(dacl, ctypes.byref(info), ctypes.sizeof(info), 2):
+        return None
+    aces: list[bytes] = []
+    for index in range(info.AceCount):
+        ace = ctypes.c_void_p()
+        if not GetAce(dacl, index, ctypes.byref(ace)) or not ace.value:
+            return None
+        ace_header = ctypes.string_at(ace, 4)
+        ace_size = int.from_bytes(ace_header[2:4], "little")
+        aces.append(ctypes.string_at(ace, ace_size))
+    return (
+        True,
+        bool(defaulted.value),
+        dacl_control,
+        tuple(aces),
+    )
+
+
+def compare_security_descriptors(
+    left: SecurityDescriptorSnapshot, right: SecurityDescriptorSnapshot
+) -> DescriptorComparison:
+    """Compare DACL security semantics while ignoring serialization details."""
+    left_semantic = _semantic_descriptor(left)
+    right_semantic = _semantic_descriptor(right)
+    if left_semantic is None or right_semantic is None:
+        return DescriptorComparison.UNABLE_TO_COMPARE
+    return (
+        DescriptorComparison.EQUAL
+        if left_semantic == right_semantic
+        else DescriptorComparison.DIFFERENT
+    )
+
+
+def _describe_semantic_difference(
+    left: SecurityDescriptorSnapshot, right: SecurityDescriptorSnapshot
+) -> str:
+    """Describe strict DACL semantic differences for native failure diagnostics."""
+    left_semantic = _semantic_descriptor(left)
+    right_semantic = _semantic_descriptor(right)
+    if left_semantic is None or right_semantic is None:
+        return "semantic inspection unavailable"
+    differences: list[str] = []
+    semantic_type = tuple[bool, bool, int, tuple[bytes, ...]]
+    left_present, left_defaulted, left_control, left_aces = cast(semantic_type, left_semantic)
+    right_present, right_defaulted, right_control, right_aces = cast(
+        semantic_type, right_semantic
+    )
+    if left_present != right_present:
+        differences.append(f"DACL presence {left_present!r} != {right_present!r}")
+    if left_defaulted != right_defaulted:
+        differences.append(f"DACL defaulted {left_defaulted!r} != {right_defaulted!r}")
+    if left_control != right_control:
+        differences.append(
+            f"DACL control flags 0x{left_control:04X} != 0x{right_control:04X}"
+        )
+    if len(left_aces) != len(right_aces):
+        differences.append(f"ACE count {len(left_aces)} != {len(right_aces)}")
+    for index, (left_ace, right_ace) in enumerate(zip(left_aces, right_aces)):  # noqa: B905
+        if left_ace != right_ace:
+            differences.append(
+                f"ACE {index} differs: {left_ace.hex()} != {right_ace.hex()}"
+            )
+    if not differences:
+        differences.append("unknown semantic difference")
+    return "; ".join(differences)
 
 
 def _verify_expected_ace(
@@ -516,7 +670,12 @@ def restore_workspace_access(grant: WorkspaceAclGrant) -> None:
         grant.failure = f"Unable to read current workspace ACL: {exc}"
         raise WindowsAclError(grant.failure) from exc
     grant.unresolved_current = current
-    if current.descriptor != grant.applied.descriptor:
+    comparison = compare_security_descriptors(current, grant.applied)
+    if comparison == DescriptorComparison.UNABLE_TO_COMPARE:
+        grant.state = "failed"
+        grant.failure = "Unable to semantically compare current and applied workspace ACLs"
+        raise WindowsAclError(grant.failure, mutation_uncertain=True)
+    if comparison == DescriptorComparison.DIFFERENT:
         grant.state = "conflict"
         grant.failure = "Workspace ACL changed concurrently; restoration refused"
         raise WindowsAclError(grant.failure)
@@ -535,9 +694,12 @@ def restore_workspace_access(grant: WorkspaceAclGrant) -> None:
             )
         restored = read_security_descriptor(grant.workspace)
         grant.unresolved_current = restored
-        if restored.descriptor != grant.original.descriptor:
+        comparison = compare_security_descriptors(restored, grant.original)
+        if comparison != DescriptorComparison.EQUAL:
             raise WindowsAclError(
-                "Workspace ACL restoration failed post-application verification",
+                "Workspace ACL restoration failed post-application verification "
+                f"({comparison.value}): "
+                f"{_describe_semantic_difference(restored, grant.original)}",
                 mutation_uncertain=True,
             )
         grant.state = "restored"
