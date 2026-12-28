@@ -9,10 +9,10 @@ from __future__ import annotations
 import ctypes
 import platform
 import uuid
+from ctypes import wintypes
 from pathlib import Path
 
 import pytest
-from ctypes import wintypes
 
 import velix_agent.sandbox.backends.windows as windows
 import velix_agent.sandbox.backends.windows_acl as acl
@@ -164,11 +164,13 @@ def _set_dacl(
 ) -> int:
     buffer, dacl = acl._snapshot_dacl(snapshot)
     # Keep the descriptor buffer alive while SetNamedSecurityInfoW consumes dacl.
-    return int(
+    result = int(
         acl.SetNamedSecurityInfoW(
             str(workspace), acl.SE_FILE_OBJECT, security_info, None, None, dacl, None
         )
     )
+    del buffer
+    return result
 
 
 def _run_strategy(
@@ -307,8 +309,14 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
         for name, security_info in (
             ("dacl_only", acl.DACL_SECURITY_INFORMATION),
             ("original_protection", acl.DACL_SECURITY_INFORMATION | original_protection),
-            ("explicit_protected", acl.DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION),
-            ("explicit_unprotected", acl.DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION),
+            (
+                "explicit_protected",
+                acl.DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ),
+            (
+                "explicit_unprotected",
+                acl.DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+            ),
         ):
             try:
                 strategy_confirmed = _run_strategy(tmp_path, name, security_info)
