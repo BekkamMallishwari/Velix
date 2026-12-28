@@ -53,7 +53,7 @@ def _sid_text(pointer: ctypes.c_void_p) -> str:
     try:
         return rendered.value or "<empty>"
     finally:
-        windows.LocalFree(ctypes.cast(rendered, ctypes.c_void_p))
+        acl.LocalFree(ctypes.cast(rendered, ctypes.c_void_p))
 
 
 def _ace_sid_offset(ace_type: int, raw: bytes) -> int | None:
@@ -265,7 +265,8 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
     baseline_workspace = tmp_path / "baseline"
     baseline_workspace.mkdir()
     baseline_grant: acl.WorkspaceAclGrant | None = None
-    cleanup_confirmed = False
+    baseline_cleanup_confirmed = False
+    strategy_cleanup_confirmed: dict[str, bool] = {}
     try:
         original = acl.read_security_descriptor(baseline_workspace)
         baseline_grant = acl.grant_workspace_access(baseline_workspace, _CURRENT_SID)
@@ -273,7 +274,7 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
         restoration_error: Exception | None = None
         try:
             acl.restore_workspace_access(baseline_grant)
-            cleanup_confirmed = restoration_error is None
+            baseline_cleanup_confirmed = restoration_error is None
         except Exception as exc:
             restoration_error = exc
         after_restore = acl.read_security_descriptor(baseline_workspace)
@@ -291,9 +292,9 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
             acl.compare_security_descriptors(after_restore, original)
             == acl.DescriptorComparison.EQUAL
         )
-        cleanup_confirmed = cleanup_confirmed and baseline_equal
-        if not cleanup_confirmed:
-            pytest.fail(
+        baseline_cleanup_confirmed = baseline_cleanup_confirmed and baseline_equal
+        if not baseline_cleanup_confirmed:
+            print(
                 "Baseline restoration unresolved; profile/SID retained: "
                 f"workspace={baseline_workspace} profile={profile} SID={_CURRENT_SID.value} "
                 f"restoration_result=unresolved "
@@ -327,14 +328,34 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
                     f"strategy={name} profile={profile} sid={_CURRENT_SID.value} "
                     f"error={exc!r}"
                 )
-            cleanup_confirmed = strategy_confirmed and cleanup_confirmed
+            strategy_cleanup_confirmed[name] = strategy_confirmed
         print(
             "\nSTRATEGY in_memory_SetSecurityDescriptorControl: not run; "
             "the adjusted descriptor cannot be safely persisted by "
             "SetNamedSecurityInfoW, which accepts a DACL rather than a full descriptor."
         )
+        all_cleanup_confirmed = baseline_cleanup_confirmed and all(
+            strategy_cleanup_confirmed.values()
+        )
+        print(
+            "\nCLEANUP confirmation: "
+            f"baseline={baseline_cleanup_confirmed} "
+            f"strategies={strategy_cleanup_confirmed}"
+        )
+        if not all_cleanup_confirmed:
+            pytest.fail(
+                "ACL restoration unresolved; profile/SID retained: "
+                f"profile={profile} SID={_CURRENT_SID.value} "
+                f"baseline={baseline_cleanup_confirmed} "
+                f"strategies={strategy_cleanup_confirmed}"
+            )
     finally:
-        if cleanup_confirmed and _CURRENT_SID.value:
+        if (
+            baseline_cleanup_confirmed
+            and strategy_cleanup_confirmed
+            and all(strategy_cleanup_confirmed.values())
+            and _CURRENT_SID.value
+        ):
             cleanup_failures: list[str] = []
             if windows.FreeSid(_CURRENT_SID):
                 cleanup_failures.append("FreeSid failed")
