@@ -238,7 +238,7 @@ _CURRENT_PROFILE = "<not-created>"
 
 
 def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
-    profile = f"VelixAgent.RestoreExperiment.{uuid.uuid4()}"
+    profile = f"VelixAgent.Restore.{uuid.uuid4().hex}"
     global _CURRENT_PROFILE
     _CURRENT_PROFILE = profile
     _CURRENT_SID.value = None
