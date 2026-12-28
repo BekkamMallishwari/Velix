@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import platform
+import sys
 import uuid
 from ctypes import wintypes
 from pathlib import Path
@@ -364,8 +365,18 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
             if windows.DeleteAppContainerProfile(profile) != 0:
                 cleanup_failures.append("DeleteAppContainerProfile failed")
             if cleanup_failures:
-                pytest.fail("Experiment cleanup failed: " + "; ".join(cleanup_failures))
+                cleanup_message = "Experiment cleanup failed: " + "; ".join(cleanup_failures)
+                active_exception = sys.exc_info()[1]
+                if active_exception is not None:
+                    active_exception.add_note(cleanup_message)
+                else:
+                    pytest.fail(cleanup_message)
         elif _CURRENT_SID.value:
-            pytest.fail(
+            cleanup_message = (
                 f"Unresolved cleanup; retained profile={profile} SID={_CURRENT_SID.value}"
             )
+            active_exception = sys.exc_info()[1]
+            if active_exception is not None:
+                active_exception.add_note(cleanup_message)
+            else:
+                pytest.fail(cleanup_message)
