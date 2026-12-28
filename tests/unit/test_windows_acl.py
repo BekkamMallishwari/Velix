@@ -452,6 +452,45 @@ def test_restoration_xfail_requires_only_auto_inherited_difference(
     assert restoration_experiment._all_unresolved_are_auto_inherited_only(baseline, strategies)
 
 
+def test_restoration_diagnostic_formats_strict_semantic_difference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = object()
+    current = object()
+    semantic = {
+        original: (True, False, 0x0004, (b"ace-original",)),
+        current: (True, True, 0x0404, (b"ace-current", b"ace-extra")),
+    }
+    monkeypatch.setattr(acl, "_semantic_descriptor", semantic.__getitem__)
+    monkeypatch.setattr(
+        restoration_experiment,
+        "_descriptor_report",
+        lambda snapshot: f"report-{semantic[snapshot]}",
+    )
+    monkeypatch.setattr(
+        restoration_experiment.acl,
+        "compare_security_descriptors",
+        lambda left, right: acl.DescriptorComparison.DIFFERENT,
+    )
+
+    output: list[str] = []
+    monkeypatch.setattr(
+        restoration_experiment,
+        "print",
+        lambda value, **kwargs: output.append(value),
+        raising=False,
+    )
+    restoration_experiment._print_descriptor_diagnostics(
+        "STRATEGY test", original, current, current, RuntimeError("restore failed")
+    )
+
+    rendered = "\n".join(output)
+    assert "exception=RuntimeError('restore failed')" in rendered
+    assert "control_flags=0x0404->0x0004" in rendered
+    assert "dacl_defaulted=True->False" in rendered
+    assert "aces=[b'ace-current', b'ace-extra']->[b'ace-original']" in rendered
+
+
 @pytest.mark.parametrize(
     "final_semantic",
     [

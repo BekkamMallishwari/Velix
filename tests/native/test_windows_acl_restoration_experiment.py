@@ -166,6 +166,57 @@ def _descriptor_report(snapshot: acl.SecurityDescriptorSnapshot) -> str:
     return " ".join(lines)
 
 
+def _descriptor_difference_report(
+    current: acl.SecurityDescriptorSnapshot,
+    original: acl.SecurityDescriptorSnapshot,
+) -> str:
+    """Render strict semantic differences without normalizing either descriptor."""
+    current_semantic = acl._semantic_descriptor(current)
+    original_semantic = acl._semantic_descriptor(original)
+    if current_semantic is None or original_semantic is None:
+        return "semantic_difference=unavailable"
+    current_present, current_defaulted, current_flags, current_aces = current_semantic
+    original_present, original_defaulted, original_flags, original_aces = original_semantic
+    differences: list[str] = []
+    if current_flags != original_flags:
+        differences.append(
+            f"control_flags=0x{current_flags:04X}->0x{original_flags:04X}"
+        )
+    if current_present != original_present:
+        differences.append(f"dacl_present={current_present!r}->{original_present!r}")
+    if current_defaulted != original_defaulted:
+        differences.append(f"dacl_defaulted={current_defaulted!r}->{original_defaulted!r}")
+    if current_aces != original_aces:
+        differences.append(
+            f"aces={list(current_aces)!r}->{list(original_aces)!r}"
+        )
+    return "semantic_difference=" + (", ".join(differences) or "none")
+
+
+def _print_descriptor_diagnostics(
+    label: str,
+    original: acl.SecurityDescriptorSnapshot,
+    after_grant: acl.SecurityDescriptorSnapshot | None,
+    after_restore: acl.SecurityDescriptorSnapshot | None,
+    exception: Exception | None = None,
+) -> None:
+    """Print complete native diagnostics and flush them for CI visibility."""
+    print(f"\n{label} diagnostics", flush=True)
+    print(f"exception={exception!r}", flush=True)
+    print(f"original: {_descriptor_report(original)}", flush=True)
+    if after_grant is None:
+        print("after_grant: <unavailable>", flush=True)
+    else:
+        print(f"after_grant: {_descriptor_report(after_grant)}", flush=True)
+    if after_restore is None:
+        print("after_restore: <unavailable>", flush=True)
+    else:
+        print(f"after_restore: {_descriptor_report(after_restore)}", flush=True)
+        comparison = acl.compare_security_descriptors(after_restore, original)
+        print(f"semantic_comparison={comparison.value}", flush=True)
+        print(_descriptor_difference_report(after_restore, original), flush=True)
+
+
 def _set_dacl(
     workspace: Path,
     snapshot: acl.SecurityDescriptorSnapshot,
@@ -206,15 +257,10 @@ def _run_strategy(
         restoration_error = exc
         restore_code = None
         after_restore = acl.read_security_descriptor(workspace)
-    print(f"\nSTRATEGY {name} workspace={workspace}")
-    print(f"apply_return_code={apply_code} restore_return_code={restore_code}")
-    print(f"restoration_error={restoration_error!r}")
-    print(f"before: {_descriptor_report(original)}")
-    print(f"after_apply: {_descriptor_report(after_apply)}")
-    print(f"after_restore: {_descriptor_report(after_restore)}")
-    print(
-        "semantic_equal="
-        f"{acl.compare_security_descriptors(after_restore, original).value}"
+    print(f"\nSTRATEGY {name} workspace={workspace}", flush=True)
+    print(f"apply_return_code={apply_code} restore_return_code={restore_code}", flush=True)
+    _print_descriptor_diagnostics(
+        f"STRATEGY {name}", original, after_apply, after_restore, restoration_error
     )
     assert apply_code == acl.ERROR_SUCCESS
     semantic_equal = acl.compare_security_descriptors(after_restore, original)
@@ -226,7 +272,8 @@ def _run_strategy(
     print(
         f"restoration_result={'confirmed' if confirmed else 'unresolved'} "
         f"workspace={workspace} strategy={name} profile={_CURRENT_PROFILE} "
-        f"sid={_CURRENT_SID.value}"
+        f"sid={_CURRENT_SID.value}",
+        flush=True,
     )
     return confirmed, original, after_restore
 
@@ -406,15 +453,10 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
         except Exception as exc:
             restoration_error = exc
         after_restore = acl.read_security_descriptor(baseline_workspace)
-        print("\nBASELINE restore_workspace_access")
-        print(f"returned_successfully={restoration_error is None}")
-        print(f"restoration_error={restoration_error!r}")
-        print(f"before: {_descriptor_report(original)}")
-        print(f"after_grant: {_descriptor_report(after_grant)}")
-        print(f"after_restore: {_descriptor_report(after_restore)}")
-        print(
-            "semantic_equal="
-            f"{acl.compare_security_descriptors(after_restore, original).value}"
+        print("\nBASELINE restore_workspace_access", flush=True)
+        print(f"returned_successfully={restoration_error is None}", flush=True)
+        _print_descriptor_diagnostics(
+            "BASELINE", original, after_grant, after_restore, restoration_error
         )
         baseline_equal = (
             acl.compare_security_descriptors(after_restore, original)
@@ -458,7 +500,14 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
                 print(
                     f"restoration_result=unresolved workspace={tmp_path / name} "
                     f"strategy={name} profile={profile} sid={_CURRENT_SID.value} "
-                    f"error={exc!r}"
+                    f"error={exc!r}",
+                    flush=True,
+                )
+                print(
+                    f"STRATEGY {name} diagnostics unavailable: "
+                    f"exception={exc!r}; original/after_grant/after_restore "
+                    "were not returned by the strategy",
+                    flush=True,
                 )
             strategy_cleanup_confirmed[name] = strategy_confirmed
         print(
