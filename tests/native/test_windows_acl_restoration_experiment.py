@@ -279,7 +279,12 @@ def _run_strategy(
     root: Path,
     name: str,
     security_info: int,
-) -> tuple[bool, acl.SecurityDescriptorSnapshot, acl.SecurityDescriptorSnapshot]:
+) -> tuple[
+    bool,
+    acl.SecurityDescriptorSnapshot,
+    acl.SecurityDescriptorSnapshot,
+    acl.SecurityDescriptorSnapshot,
+]:
     workspace = root / name
     workspace.mkdir()
     original = acl.read_security_descriptor(workspace)
@@ -317,7 +322,53 @@ def _run_strategy(
         f"sid={_CURRENT_SID.value}",
         flush=True,
     )
-    return confirmed, original, after_restore
+    return confirmed, original, after_apply, after_restore
+
+
+def _cleanup_diagnostic_strategy(
+    name: str,
+    result: tuple[
+        bool,
+        acl.SecurityDescriptorSnapshot,
+        acl.SecurityDescriptorSnapshot,
+        acl.SecurityDescriptorSnapshot,
+    ],
+    workspace: Path,
+) -> bool:
+    """Clean up an unresolved diagnostic result without masking its outcome."""
+    strategy_result, original, _after_grant, after_restore = result
+    if strategy_result:
+        cleanup_result = True
+    else:
+        current = acl.read_security_descriptor(workspace)
+        if (
+            acl.compare_security_descriptors(current, after_restore)
+            != acl.DescriptorComparison.EQUAL
+        ):
+            cleanup_result = False
+            print(
+                f"cleanup_result=unresolved workspace={workspace} strategy={name} "
+                "reason=concurrent_acl_change",
+                flush=True,
+            )
+        else:
+            try:
+                _restore_full_descriptor(workspace, original)
+                reread = acl.read_security_descriptor(workspace)
+                cleanup_result = (
+                    acl.compare_security_descriptors(reread, original)
+                    == acl.DescriptorComparison.EQUAL
+                )
+            except Exception as exc:
+                cleanup_result = False
+                print(f"cleanup_error={exc!r}", flush=True)
+    print(
+        f"strategy_result={'confirmed' if strategy_result else 'unresolved'} "
+        f"cleanup_result={'confirmed' if cleanup_result else 'unresolved'} "
+        f"workspace={workspace} strategy={name}",
+        flush=True,
+    )
+    return cleanup_result
 
 
 def _control_flags(snapshot: acl.SecurityDescriptorSnapshot) -> int:
@@ -366,7 +417,13 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
     baseline_cleanup_confirmed = False
     strategy_results: dict[
         str,
-        tuple[bool, acl.SecurityDescriptorSnapshot, acl.SecurityDescriptorSnapshot] | None,
+        tuple[
+            bool,
+            acl.SecurityDescriptorSnapshot,
+            acl.SecurityDescriptorSnapshot,
+            acl.SecurityDescriptorSnapshot,
+        ]
+        | None,
     ] = {}
     strategy_cleanup_confirmed: dict[str, bool] = {}
     try:
@@ -419,7 +476,9 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
             try:
                 strategy_result = _run_strategy(tmp_path, name, security_info)
                 strategy_results[name] = strategy_result
-                strategy_confirmed = strategy_result[0]
+                strategy_confirmed = _cleanup_diagnostic_strategy(
+                    name, strategy_result, tmp_path / name
+                )
             except Exception as exc:
                 strategy_results[name] = None
                 strategy_confirmed = False
@@ -449,8 +508,18 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
                 f"error={exc!r}",
                 flush=True,
             )
-        all_cleanup_confirmed = baseline_cleanup_confirmed and all(
-            strategy_cleanup_confirmed.values()
+        # This gate is intentionally based only on cleanup confirmations.  The
+        # diagnostic outcomes may be unresolved when their full-descriptor
+        # fallback cleanup succeeded; production restoration remains an
+        # independent required workspace cleanup entry.
+        production_cleanup_confirmed = strategy_cleanup_confirmed.get(
+            "full_descriptor", False
+        )
+        all_workspace_cleanup_confirmed = all(strategy_cleanup_confirmed.values())
+        all_cleanup_confirmed = (
+            baseline_cleanup_confirmed
+            and all_workspace_cleanup_confirmed
+            and production_cleanup_confirmed
         )
         print(
             "\nCLEANUP confirmation: "

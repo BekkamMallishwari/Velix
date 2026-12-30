@@ -490,6 +490,91 @@ def test_full_descriptor_strategy_reports_native_failure(monkeypatch: pytest.Mon
         restoration_experiment._restore_full_descriptor(Path("C:\\workspace"), original)
 
 
+def _diagnostic_result(confirmed: bool = False):
+    original = object()
+    after_apply = object()
+    after_restore = object()
+    return confirmed, original, after_apply, after_restore
+
+
+def test_diagnostic_failure_uses_successful_full_descriptor_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = _diagnostic_result()
+    monkeypatch.setattr(acl, "read_security_descriptor", lambda _: result[3])
+    monkeypatch.setattr(
+        acl,
+        "compare_security_descriptors",
+        MagicMock(
+            side_effect=[
+                acl.DescriptorComparison.EQUAL,
+                acl.DescriptorComparison.EQUAL,
+            ]
+        ),
+    )
+    restore = MagicMock()
+    monkeypatch.setattr(restoration_experiment, "_restore_full_descriptor", restore)
+
+    assert restoration_experiment._cleanup_diagnostic_strategy("test", result, tmp_path) is True
+    assert result[0] is False  # fallback success does not rewrite the diagnostic result
+    restore.assert_called_once_with(tmp_path, result[1])
+
+
+def test_fallback_reread_mismatch_is_unresolved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = _diagnostic_result()
+    monkeypatch.setattr(acl, "read_security_descriptor", lambda _: result[3])
+    monkeypatch.setattr(
+        acl,
+        "compare_security_descriptors",
+        MagicMock(
+            side_effect=[
+                acl.DescriptorComparison.EQUAL,
+                acl.DescriptorComparison.DIFFERENT,
+            ]
+        ),
+    )
+    restore = MagicMock()
+    monkeypatch.setattr(restoration_experiment, "_restore_full_descriptor", restore)
+
+    assert restoration_experiment._cleanup_diagnostic_strategy("test", result, tmp_path) is False
+    restore.assert_called_once_with(tmp_path, result[1])
+
+
+def test_full_descriptor_fallback_failure_is_unresolved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = _diagnostic_result()
+    monkeypatch.setattr(acl, "read_security_descriptor", lambda _: result[3])
+    monkeypatch.setattr(
+        acl,
+        "compare_security_descriptors",
+        MagicMock(side_effect=[acl.DescriptorComparison.EQUAL]),
+    )
+    fallback = MagicMock(side_effect=RuntimeError("failed"))
+    monkeypatch.setattr(restoration_experiment, "_restore_full_descriptor", fallback)
+
+    assert restoration_experiment._cleanup_diagnostic_strategy("test", result, tmp_path) is False
+
+
+def test_fallback_requires_strict_descriptor_match(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = _diagnostic_result()
+    monkeypatch.setattr(acl, "read_security_descriptor", lambda _: result[3])
+    monkeypatch.setattr(
+        acl,
+        "compare_security_descriptors",
+        MagicMock(side_effect=[acl.DescriptorComparison.DIFFERENT]),
+    )
+    restore = MagicMock()
+    monkeypatch.setattr(restoration_experiment, "_restore_full_descriptor", restore)
+
+    assert restoration_experiment._cleanup_diagnostic_strategy("test", result, tmp_path) is False
+    restore.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "changed",
     [
