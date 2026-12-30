@@ -10,11 +10,23 @@ import ctypes
 import os
 import platform
 import stat
+from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import cast
+from typing import Protocol, TypeVar, cast
+
+_ApiResult = TypeVar("_ApiResult", int, ctypes.c_void_p, covariant=True)
+
+
+class _WindowsApiFunction(Protocol[_ApiResult]):
+    """Typing marker for a configured ctypes Windows API function."""
+
+    restype: object
+    argtypes: object
+
+    def __call__(self, *args: object) -> _ApiResult: ...
 
 
 class WindowsAclError(RuntimeError):
@@ -163,11 +175,30 @@ class WorkspaceAclGrant:
         self.failure = None
 
 
-if platform.system() == "Windows":
-    _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
-    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+GetNamedSecurityInfoW: _WindowsApiFunction[int] | None = None
+GetSecurityDescriptorDacl: _WindowsApiFunction[int] | None = None
+IsValidSecurityDescriptor: _WindowsApiFunction[int] | None = None
+GetSecurityDescriptorLength: _WindowsApiFunction[int] | None = None
+GetSecurityDescriptorControl: _WindowsApiFunction[int] | None = None
+IsValidAcl: _WindowsApiFunction[int] | None = None
+GetAclInformation: _WindowsApiFunction[int] | None = None
+GetAce: _WindowsApiFunction[int] | None = None
+EqualSid: _WindowsApiFunction[int] | None = None
+IsValidSid: _WindowsApiFunction[int] | None = None
+SetEntriesInAclW: _WindowsApiFunction[int] | None = None
+SetNamedSecurityInfoW: _WindowsApiFunction[int] | None = None
+SetFileSecurityW: _WindowsApiFunction[int] | None = None
+LocalFree: _WindowsApiFunction[ctypes.c_void_p] | None = None
+GetFileAttributesW: _WindowsApiFunction[int] | None = None
 
-    GetNamedSecurityInfoW = _advapi32.GetNamedSecurityInfoW
+
+if platform.system() == "Windows":
+    _win_dll = cast(Callable[..., ctypes.CDLL], ctypes.__dict__["WinDLL"])
+    _advapi32 = _win_dll("advapi32", use_last_error=True)
+    _kernel32 = _win_dll("kernel32", use_last_error=True)
+
+    GetNamedSecurityInfoW = cast(_WindowsApiFunction[int], _advapi32.GetNamedSecurityInfoW)
+    assert GetNamedSecurityInfoW is not None
     GetNamedSecurityInfoW.restype = wintypes.DWORD
     GetNamedSecurityInfoW.argtypes = [
         wintypes.LPCWSTR,
@@ -180,7 +211,8 @@ if platform.system() == "Windows":
         ctypes.POINTER(ctypes.c_void_p),
     ]
 
-    GetSecurityDescriptorDacl = _advapi32.GetSecurityDescriptorDacl
+    GetSecurityDescriptorDacl = cast(_WindowsApiFunction[int], _advapi32.GetSecurityDescriptorDacl)
+    assert GetSecurityDescriptorDacl is not None
     GetSecurityDescriptorDacl.restype = wintypes.BOOL
     GetSecurityDescriptorDacl.argtypes = [
         ctypes.c_void_p,
@@ -189,79 +221,82 @@ if platform.system() == "Windows":
         ctypes.POINTER(wintypes.BOOL),
     ]
 
-    IsValidSecurityDescriptor = _advapi32.IsValidSecurityDescriptor
+    IsValidSecurityDescriptor = cast(_WindowsApiFunction[int], _advapi32.IsValidSecurityDescriptor)
+    assert IsValidSecurityDescriptor is not None
     IsValidSecurityDescriptor.restype = wintypes.BOOL
     IsValidSecurityDescriptor.argtypes = [ctypes.c_void_p]
 
-    GetSecurityDescriptorLength = _advapi32.GetSecurityDescriptorLength
+    GetSecurityDescriptorLength = cast(
+        _WindowsApiFunction[int], _advapi32.GetSecurityDescriptorLength
+    )
+    assert GetSecurityDescriptorLength is not None
     GetSecurityDescriptorLength.restype = wintypes.DWORD
     GetSecurityDescriptorLength.argtypes = [ctypes.c_void_p]
-    GetSecurityDescriptorControl = _advapi32.GetSecurityDescriptorControl
+    GetSecurityDescriptorControl = cast(
+        _WindowsApiFunction[int], _advapi32.GetSecurityDescriptorControl
+    )
+    assert GetSecurityDescriptorControl is not None
     GetSecurityDescriptorControl.restype = wintypes.BOOL
     GetSecurityDescriptorControl.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)
     ]
 
-    IsValidAcl = _advapi32.IsValidAcl
+    IsValidAcl = cast(_WindowsApiFunction[int], _advapi32.IsValidAcl)
+    assert IsValidAcl is not None
     IsValidAcl.restype = wintypes.BOOL
     IsValidAcl.argtypes = [ctypes.c_void_p]
 
-    GetAclInformation = _advapi32.GetAclInformation
+    GetAclInformation = cast(_WindowsApiFunction[int], _advapi32.GetAclInformation)
+    assert GetAclInformation is not None
     GetAclInformation.restype = wintypes.BOOL
     GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
-    GetAce = _advapi32.GetAce
+    GetAce = cast(_WindowsApiFunction[int], _advapi32.GetAce)
+    assert GetAce is not None
     GetAce.restype = wintypes.BOOL
     GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
-    EqualSid = _advapi32.EqualSid
+    EqualSid = cast(_WindowsApiFunction[int], _advapi32.EqualSid)
+    assert EqualSid is not None
     EqualSid.restype = wintypes.BOOL
     EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
-    IsValidSid = _advapi32.IsValidSid
+    IsValidSid = cast(_WindowsApiFunction[int], _advapi32.IsValidSid)
+    assert IsValidSid is not None
     IsValidSid.restype = wintypes.BOOL
     IsValidSid.argtypes = [ctypes.c_void_p]
 
-    SetEntriesInAclW = _advapi32.SetEntriesInAclW
+    SetEntriesInAclW = cast(_WindowsApiFunction[int], _advapi32.SetEntriesInAclW)
+    assert SetEntriesInAclW is not None
     SetEntriesInAclW.restype = wintypes.DWORD
     SetEntriesInAclW.argtypes = [
         wintypes.DWORD, ctypes.POINTER(EXPLICIT_ACCESS_W), ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_void_p),
     ]
 
-    SetNamedSecurityInfoW = _advapi32.SetNamedSecurityInfoW
+    SetNamedSecurityInfoW = cast(_WindowsApiFunction[int], _advapi32.SetNamedSecurityInfoW)
+    assert SetNamedSecurityInfoW is not None
     SetNamedSecurityInfoW.restype = wintypes.DWORD
     SetNamedSecurityInfoW.argtypes = [
         wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
 
-    SetFileSecurityW = _advapi32.SetFileSecurityW
+    SetFileSecurityW = cast(_WindowsApiFunction[int], _advapi32.SetFileSecurityW)
+    assert SetFileSecurityW is not None
     SetFileSecurityW.restype = wintypes.BOOL
     SetFileSecurityW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p,
     ]
 
-    LocalFree = _kernel32.LocalFree
+    LocalFree = cast(_WindowsApiFunction[ctypes.c_void_p], _kernel32.LocalFree)
+    assert LocalFree is not None
     LocalFree.restype = ctypes.c_void_p
     LocalFree.argtypes = [ctypes.c_void_p]
-    GetFileAttributesW = _kernel32.GetFileAttributesW
+    GetFileAttributesW = cast(_WindowsApiFunction[int], _kernel32.GetFileAttributesW)
+    assert GetFileAttributesW is not None
     GetFileAttributesW.restype = wintypes.DWORD
     GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
 else:
-    GetNamedSecurityInfoW = None
-    GetSecurityDescriptorDacl = None
-    IsValidSecurityDescriptor = None
-    GetSecurityDescriptorLength = None
-    GetSecurityDescriptorControl = None
-    IsValidAcl = None
-    GetAclInformation = None
-    GetAce = None
-    EqualSid = None
-    IsValidSid = None
-    SetEntriesInAclW = None
-    SetNamedSecurityInfoW = None
-    SetFileSecurityW = None
-    LocalFree = None
-    GetFileAttributesW = None
+    pass
 
 
 def _last_error() -> int:
