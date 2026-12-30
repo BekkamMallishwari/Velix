@@ -426,32 +426,6 @@ def test_dacl_control_mask_preserves_meaningful_flags() -> None:
         assert acl._dacl_control_flags(0) != acl._dacl_control_flags(flag)
 
 
-def test_restoration_xfail_requires_only_auto_inherited_difference(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original = object()
-    final = object()
-    semantic = {
-        original: (True, False, 0x0004, (b"ace-a", b"ace-b")),
-        final: (True, False, 0x0004 | 0x0400, (b"ace-a", b"ace-b")),
-    }
-    monkeypatch.setattr(acl, "_semantic_descriptor", semantic.__getitem__)
-    monkeypatch.setattr(
-        restoration_experiment, "_control_flags", lambda snapshot: semantic[snapshot][2]
-    )
-    baseline = (False, original, final)
-    strategies = {
-        name: (False, original, final)
-        for name in (
-            "dacl_only",
-            "original_protection",
-            "explicit_protected",
-            "explicit_unprotected",
-        )
-    }
-    assert restoration_experiment._all_unresolved_are_auto_inherited_only(baseline, strategies)
-
-
 def test_restoration_diagnostic_formats_strict_semantic_difference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -491,83 +465,53 @@ def test_restoration_diagnostic_formats_strict_semantic_difference(
     assert "aces=[b'ace-current', b'ace-extra']->[b'ace-original']" in rendered
 
 
+def test_full_descriptor_strategy_passes_captured_buffer_to_native_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = acl.SecurityDescriptorSnapshot(b"captured-descriptor", _snapshot().dacl)
+    native_call = MagicMock(return_value=True)
+    monkeypatch.setattr(restoration_experiment.acl, "SetFileSecurityW", native_call)
+
+    restoration_experiment._restore_full_descriptor(Path("C:\\workspace"), original)
+
+    native_call.assert_called_once()
+    args = native_call.call_args.args
+    assert args[0] == "C:\\workspace"
+    assert args[1] == acl.DACL_SECURITY_INFORMATION
+    assert ctypes.string_at(args[2], len(original.descriptor)) == original.descriptor
+
+
+def test_full_descriptor_strategy_reports_native_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = acl.SecurityDescriptorSnapshot(b"captured-descriptor", _snapshot().dacl)
+    monkeypatch.setattr(restoration_experiment.acl, "SetFileSecurityW", lambda *args: False)
+    monkeypatch.setattr(restoration_experiment.acl, "_last_error", lambda: 5)
+
+    with pytest.raises(RuntimeError, match=r"SetFileSecurityW failed \(Win32 error 5\)"):
+        restoration_experiment._restore_full_descriptor(Path("C:\\workspace"), original)
+
+
 @pytest.mark.parametrize(
-    "final_semantic",
+    "changed",
     [
         (True, False, 0x0004 | 0x0400 | 0x1000, (b"ace-a", b"ace-b")),
         (True, False, 0x0004 | 0x0400, (b"ace-a", b"different")),
         (True, False, 0x0004 | 0x0400, (b"ace-b", b"ace-a")),
-        (False, False, 0x0004 | 0x0400, (b"ace-a", b"ace-b")),
-        (True, True, 0x0004 | 0x0400, (b"ace-a", b"ace-b")),
     ],
-    ids=["other-control-flag", "ace-contents", "ace-order", "presence", "defaulted"],
+    ids=["control-flag", "ace-bytes", "ace-order"],
 )
-def test_restoration_xfail_rejects_any_other_difference(
-    monkeypatch: pytest.MonkeyPatch, final_semantic: tuple[bool, bool, int, tuple[bytes, ...]]
-) -> None:
-    original = object()
-    final = object()
-    semantic = {
-        original: (True, False, 0x0004, (b"ace-a", b"ace-b")),
-        final: final_semantic,
-    }
-    monkeypatch.setattr(acl, "_semantic_descriptor", semantic.__getitem__)
-    monkeypatch.setattr(
-        restoration_experiment,
-        "_control_flags",
-        lambda snapshot: acl._semantic_descriptor(snapshot)[2],
-    )
-    baseline = (False, original, final)
-    strategies = {"dacl_only": (False, original, final)}
-    assert not restoration_experiment._all_unresolved_are_auto_inherited_only(baseline, strategies)
-
-
-def test_restoration_xfail_rejects_missing_or_different_strategy(
+def test_full_descriptor_restoration_requires_strict_semantic_equality(
     monkeypatch: pytest.MonkeyPatch,
+    changed: tuple[bool, bool, int, tuple[bytes, ...]],
 ) -> None:
     original = object()
-    final = object()
+    current = object()
     semantic = {
-        original: (True, False, 0x0004, (b"ace",)),
-        final: (True, False, 0x0404, (b"ace",)),
+        original: (True, False, 0x0004 | 0x0400, (b"ace-a", b"ace-b")),
+        current: changed,
     }
     monkeypatch.setattr(acl, "_semantic_descriptor", semantic.__getitem__)
-    monkeypatch.setattr(
-        restoration_experiment,
-        "_control_flags",
-        lambda snapshot: semantic[snapshot][2],
-    )
-    baseline = (False, original, final)
-    complete = {
-        name: (False, original, final)
-        for name in (
-            "dacl_only",
-            "original_protection",
-            "explicit_protected",
-            "explicit_unprotected",
-        )
-    }
-    assert restoration_experiment._all_unresolved_are_auto_inherited_only(
-        baseline, complete
-    )
-    assert not restoration_experiment._all_unresolved_are_auto_inherited_only(
-        baseline, {name: complete[name] for name in tuple(complete)[:-1]}
-    )
-    assert not restoration_experiment._all_unresolved_are_auto_inherited_only(
-        baseline, {name: complete[name] for name in tuple(complete)[:2]}
-    )
-    incomplete = dict(complete)
-    incomplete["explicit_protected"] = None
-    different = object()
-    semantic[different] = (True, False, 0x0004, (b"changed",))
-    assert not restoration_experiment._all_unresolved_are_auto_inherited_only(
-        baseline, incomplete
-    )
-    different_result = dict(complete)
-    different_result["explicit_protected"] = (False, original, different)
-    assert not restoration_experiment._all_unresolved_are_auto_inherited_only(
-        baseline, different_result
-    )
+
+    assert acl.compare_security_descriptors(current, original) == acl.DescriptorComparison.DIFFERENT
 
 
 def test_grant_applies_only_dacl_to_canonical_workspace(
@@ -632,13 +576,18 @@ def test_restore_is_idempotent_after_exact_match(tmp_path, monkeypatch: pytest.M
     monkeypatch.setattr(
         acl, "compare_security_descriptors", lambda *_: acl.DescriptorComparison.EQUAL
     )
-    monkeypatch.setattr(acl, "SetNamedSecurityInfoW", MagicMock(return_value=0))
+    set_file_security = MagicMock(return_value=True)
+    monkeypatch.setattr(acl, "SetFileSecurityW", set_file_security)
     monkeypatch.setattr(acl, "GetSecurityDescriptorDacl", _present_dacl)
 
     acl.restore_workspace_access(grant)
     assert grant.state == "restored"
     acl.restore_workspace_access(grant)
-    acl.SetNamedSecurityInfoW.assert_called_once()
+    set_file_security.assert_called_once()
+    assert (
+        ctypes.string_at(set_file_security.call_args.args[2], len(grant.original.descriptor))
+        == grant.original.descriptor
+    )
 
 
 def test_restore_refuses_concurrent_acl_change(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -652,6 +601,7 @@ def test_restore_refuses_concurrent_acl_change(tmp_path, monkeypatch: pytest.Mon
     )
     apply = MagicMock()
     monkeypatch.setattr(acl, "SetNamedSecurityInfoW", apply)
+    monkeypatch.setattr(acl, "SetFileSecurityW", MagicMock(return_value=True))
     with pytest.raises(acl.WindowsAclError, match="changed concurrently"):
         acl.restore_workspace_access(grant)
     assert grant.state == "conflict"
@@ -663,8 +613,15 @@ def test_restore_native_failure_is_unresolved(tmp_path, monkeypatch: pytest.Monk
     grant = _grant(tmp_path)
     monkeypatch.setattr(acl, "read_security_descriptor", lambda _: grant.applied)
     monkeypatch.setattr(acl, "GetSecurityDescriptorDacl", _present_dacl)
-    monkeypatch.setattr(acl, "SetNamedSecurityInfoW", lambda *args: 5)
-    with pytest.raises(acl.WindowsAclError):
+    monkeypatch.setattr(
+        acl, "compare_security_descriptors", lambda *_: acl.DescriptorComparison.EQUAL
+    )
+    monkeypatch.setattr(acl, "SetFileSecurityW", lambda *args: False)
+    monkeypatch.setattr(acl, "_last_error", lambda: 5)
+    with pytest.raises(
+        acl.WindowsAclError,
+        match=r"SetFileSecurityW restoration failed \(Win32 error 5\)",
+    ):
         acl.restore_workspace_access(grant)
     assert grant.state == "failed"
     assert grant.failure is not None

@@ -1,7 +1,8 @@
-"""Diagnostic probes for Windows DACL restoration metadata.
+"""Native probes for Windows full-descriptor ACL restoration.
 
-This is intentionally not a correctness test.  It prints the native state that
-Windows produces for several documented SetNamedSecurityInfo strategies.
+The SetNamedSecurityInfoW cases remain diagnostic comparisons.  The production
+restoration path is exercised through SetFileSecurityW with the captured,
+self-relative descriptor.
 """
 
 from __future__ import annotations
@@ -36,16 +37,6 @@ OBJECT_ACE_TYPES = {5, 6, 7, 8, 11, 12, 13, 14}
 ACE_OBJECT_TYPE_PRESENT = 0x1
 ACE_INHERITED_OBJECT_TYPE_PRESENT = 0x2
 ACE_OBJECT_FLAGS_MASK = ACE_OBJECT_TYPE_PRESENT | ACE_INHERITED_OBJECT_TYPE_PRESENT
-REQUIRED_STRATEGY_NAMES = frozenset(
-    {
-        "dacl_only",
-        "original_protection",
-        "explicit_protected",
-        "explicit_unprotected",
-    }
-)
-
-
 def _advapi():
     return ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
 
@@ -233,6 +224,57 @@ def _set_dacl(
     return result
 
 
+def _restore_full_descriptor(
+    workspace: Path, original: acl.SecurityDescriptorSnapshot
+) -> None:
+    """Restore the captured self-relative descriptor through the production API."""
+    descriptor_buffer = ctypes.create_string_buffer(original.descriptor)
+    # The buffer must remain alive while SetFileSecurityW reads the descriptor.
+    if not acl.SetFileSecurityW(
+        str(workspace), acl.DACL_SECURITY_INFORMATION, descriptor_buffer
+    ):
+        error = acl._last_error()
+        raise RuntimeError(f"SetFileSecurityW failed (Win32 error {error})")
+
+
+def _run_full_descriptor_strategy(
+    root: Path,
+) -> tuple[bool, acl.SecurityDescriptorSnapshot, acl.SecurityDescriptorSnapshot]:
+    workspace = root / "full_descriptor"
+    workspace.mkdir()
+    original = acl.read_security_descriptor(workspace)
+    with acl.construct_derived_acl(original, _CURRENT_SID.value) as derived:
+        apply_code = int(
+            acl.SetNamedSecurityInfoW(
+                str(workspace), acl.SE_FILE_OBJECT, acl.DACL_SECURITY_INFORMATION,
+                None, None, derived.pointer, None,
+            )
+        )
+    after_apply = acl.read_security_descriptor(workspace)
+    restoration_error: Exception | None = None
+    try:
+        _restore_full_descriptor(workspace, original)
+    except Exception as exc:
+        restoration_error = exc
+    after_restore = acl.read_security_descriptor(workspace)
+    print(f"\nSTRATEGY full_descriptor workspace={workspace}", flush=True)
+    print(f"apply_return_code={apply_code}", flush=True)
+    _print_descriptor_diagnostics(
+        "STRATEGY full_descriptor", original, after_apply, after_restore,
+        restoration_error,
+    )
+    assert apply_code == acl.ERROR_SUCCESS
+    comparison = acl.compare_security_descriptors(after_restore, original)
+    confirmed = restoration_error is None and comparison == acl.DescriptorComparison.EQUAL
+    print(
+        f"restoration_result={'confirmed' if confirmed else 'unresolved'} "
+        f"workspace={workspace} strategy=full_descriptor profile={_CURRENT_PROFILE} "
+        f"sid={_CURRENT_SID.value}",
+        flush=True,
+    )
+    return confirmed, original, after_restore
+
+
 def _run_strategy(
     root: Path,
     name: str,
@@ -289,118 +331,6 @@ def _control_flags(snapshot: acl.SecurityDescriptorSnapshot) -> int:
     return int(control.value)
 
 
-def _only_auto_inherited_flag_differs(
-    current: acl.SecurityDescriptorSnapshot, original: acl.SecurityDescriptorSnapshot
-) -> bool:
-    """Identify the documented DACL-only API control-flag limitation."""
-    if acl.compare_security_descriptors(current, original) == acl.DescriptorComparison.EQUAL:
-        return False
-    current_flags = _control_flags(current)
-    original_flags = _control_flags(original)
-    if (current_flags ^ original_flags) != 0x0400:
-        return False
-    current_semantic = acl._semantic_descriptor(current)
-    original_semantic = acl._semantic_descriptor(original)
-    if current_semantic is None or original_semantic is None:
-        return False
-    current_present, current_defaulted, _, current_aces = current_semantic
-    original_present, original_defaulted, _, original_aces = original_semantic
-    return (
-        current_present == original_present
-        and current_defaulted == original_defaulted
-        and current_aces == original_aces
-    )
-
-
-def _all_unresolved_are_auto_inherited_only(
-    baseline: tuple[bool, acl.SecurityDescriptorSnapshot, acl.SecurityDescriptorSnapshot],
-    strategies: dict[
-        str,
-        tuple[bool, acl.SecurityDescriptorSnapshot, acl.SecurityDescriptorSnapshot]
-        | None,
-    ],
-) -> bool:
-    """Allow XFAIL only for complete, per-workspace 0x0400-only diagnostics."""
-    if set(strategies) != REQUIRED_STRATEGY_NAMES:
-        return False
-    if any(result is None for result in strategies.values()):
-        return False
-    baseline_confirmed, baseline_original, baseline_final = baseline
-    if baseline_confirmed:
-        return False
-    if not _only_auto_inherited_flag_differs(baseline_final, baseline_original):
-        return False
-    return all(
-        (
-            acl.compare_security_descriptors(final, original)
-            == acl.DescriptorComparison.EQUAL
-            if confirmed
-            else _only_auto_inherited_flag_differs(final, original)
-        )
-        for confirmed, original, final in strategies.values()
-    )
-
-
-def test_xfail_rejects_an_extra_strategy() -> None:
-    """An unexpected strategy must never qualify the native experiment for XFAIL."""
-    strategies = {name: None for name in REQUIRED_STRATEGY_NAMES}
-    strategies["unexpected_strategy"] = None
-
-    assert not _all_unresolved_are_auto_inherited_only(
-        (True, None, None), strategies  # type: ignore[arg-type]
-    )
-
-
-def test_xfail_rejects_inconsistent_confirmed_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    snapshot = object()
-    strategies = {name: (True, snapshot, snapshot) for name in REQUIRED_STRATEGY_NAMES}
-    monkeypatch.setattr(
-        acl,
-        "compare_security_descriptors",
-        lambda current, original: acl.DescriptorComparison.DIFFERENT,
-    )
-    monkeypatch.setattr(
-        sys.modules[__name__],
-        "_only_auto_inherited_flag_differs",
-        lambda current, original: True,
-    )
-
-    assert not _all_unresolved_are_auto_inherited_only(
-        (False, snapshot, snapshot), strategies  # type: ignore[arg-type]
-    )
-
-
-def test_xfail_accepts_only_complete_auto_inherited_results(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    snapshot = object()
-    strategies = {
-        name: (False, snapshot, snapshot) for name in REQUIRED_STRATEGY_NAMES
-    }
-    monkeypatch.setattr(
-        sys.modules[__name__],
-        "_only_auto_inherited_flag_differs",
-        lambda current, original: True,
-    )
-
-    assert _all_unresolved_are_auto_inherited_only(
-        (False, snapshot, snapshot), strategies  # type: ignore[arg-type]
-    )
-
-    for name in REQUIRED_STRATEGY_NAMES:
-        missing = dict(strategies)
-        del missing[name]
-        assert not _all_unresolved_are_auto_inherited_only(
-            (False, snapshot, snapshot), missing  # type: ignore[arg-type]
-        )
-
-        incomplete = dict(strategies)
-        incomplete[name] = None
-        assert not _all_unresolved_are_auto_inherited_only(
-            (False, snapshot, snapshot), incomplete  # type: ignore[arg-type]
-        )
-
-
 _CURRENT_SID = ctypes.c_void_p()
 _CURRENT_PROFILE = "<not-created>"
 
@@ -434,9 +364,6 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
     baseline_workspace.mkdir()
     baseline_grant: acl.WorkspaceAclGrant | None = None
     baseline_cleanup_confirmed = False
-    baseline_result: (
-        tuple[bool, acl.SecurityDescriptorSnapshot, acl.SecurityDescriptorSnapshot] | None
-    ) = None
     strategy_results: dict[
         str,
         tuple[bool, acl.SecurityDescriptorSnapshot, acl.SecurityDescriptorSnapshot] | None,
@@ -463,7 +390,6 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
             == acl.DescriptorComparison.EQUAL
         )
         baseline_cleanup_confirmed = baseline_cleanup_confirmed and baseline_equal
-        baseline_result = (baseline_cleanup_confirmed, original, after_restore)
         if not baseline_cleanup_confirmed:
             print(
                 "Baseline restoration unresolved; profile/SID retained: "
@@ -510,11 +436,19 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
                     flush=True,
                 )
             strategy_cleanup_confirmed[name] = strategy_confirmed
-        print(
-            "\nSTRATEGY in_memory_SetSecurityDescriptorControl: not run; "
-            "the adjusted descriptor cannot be safely persisted by "
-            "SetNamedSecurityInfoW, which accepts a DACL rather than a full descriptor."
-        )
+        try:
+            full_result = _run_full_descriptor_strategy(tmp_path)
+            strategy_results["full_descriptor"] = full_result
+            strategy_cleanup_confirmed["full_descriptor"] = full_result[0]
+        except Exception as exc:
+            strategy_results["full_descriptor"] = None
+            strategy_cleanup_confirmed["full_descriptor"] = False
+            print(
+                f"restoration_result=unresolved workspace={tmp_path / 'full_descriptor'} "
+                f"strategy=full_descriptor profile={profile} sid={_CURRENT_SID.value} "
+                f"error={exc!r}",
+                flush=True,
+            )
         all_cleanup_confirmed = baseline_cleanup_confirmed and all(
             strategy_cleanup_confirmed.values()
         )
@@ -524,15 +458,6 @@ def test_windows_acl_restoration_experiment(tmp_path: Path) -> None:
             f"strategies={strategy_cleanup_confirmed}"
         )
         if not all_cleanup_confirmed:
-            if baseline_result is not None and _all_unresolved_are_auto_inherited_only(
-                baseline_result, strategy_results
-            ):
-                pytest.xfail(
-                    "Expected Windows limitation: SetNamedSecurityInfoW DACL-only "
-                    "restoration cannot restore SE_DACL_AUTO_INHERITED (0x0400); "
-                    f"profile/SID retained for native diagnostics: {profile} / "
-                    f"{_CURRENT_SID.value}"
-                )
             pytest.fail(
                 "ACL restoration unresolved; profile/SID retained: "
                 f"profile={profile} SID={_CURRENT_SID.value} "

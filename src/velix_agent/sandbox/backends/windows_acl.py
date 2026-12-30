@@ -234,6 +234,12 @@ if platform.system() == "Windows":
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
 
+    SetFileSecurityW = _advapi32.SetFileSecurityW
+    SetFileSecurityW.restype = wintypes.BOOL
+    SetFileSecurityW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p,
+    ]
+
     LocalFree = _kernel32.LocalFree
     LocalFree.restype = ctypes.c_void_p
     LocalFree.argtypes = [ctypes.c_void_p]
@@ -253,6 +259,7 @@ else:
     IsValidSid = None
     SetEntriesInAclW = None
     SetNamedSecurityInfoW = None
+    SetFileSecurityW = None
     LocalFree = None
     GetFileAttributesW = None
 
@@ -664,8 +671,8 @@ def restore_workspace_access(grant: WorkspaceAclGrant) -> None:
         return
     if grant.state != "applied":
         raise WindowsAclError(f"Workspace ACL grant is not restorable (state={grant.state})")
-    if SetNamedSecurityInfoW is None:
-        raise WindowsAclError("SetNamedSecurityInfoW is unavailable")
+    if SetFileSecurityW is None:
+        raise WindowsAclError("SetFileSecurityW is unavailable")
 
     try:
         current = read_security_descriptor(grant.workspace)
@@ -686,14 +693,15 @@ def restore_workspace_access(grant: WorkspaceAclGrant) -> None:
 
     grant.state = "restoring"
     try:
-        _original_buffer, original_dacl = _snapshot_dacl(grant.original)
-        error = SetNamedSecurityInfoW(
-            str(grant.workspace), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-            None, None, original_dacl, None,
-        )
-        if error != ERROR_SUCCESS:
+        # SetFileSecurityW consumes the complete self-relative descriptor. Keep
+        # the Python-owned buffer alive through the native call.
+        original_buffer = ctypes.create_string_buffer(grant.original.descriptor)
+        if not SetFileSecurityW(
+            str(grant.workspace), DACL_SECURITY_INFORMATION, original_buffer
+        ):
+            error = _last_error()
             raise WindowsAclError(
-                f"SetNamedSecurityInfoW restoration failed (Win32 error {error})",
+                f"SetFileSecurityW restoration failed (Win32 error {error})",
                 mutation_uncertain=True,
             )
         restored = read_security_descriptor(grant.workspace)
