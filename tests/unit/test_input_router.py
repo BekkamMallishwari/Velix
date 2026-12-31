@@ -204,6 +204,7 @@ def test_ssrf_dns_resolution(monkeypatch):
 
 
 def test_url_404(monkeypatch):
+    monkeypatch.setattr("socket.gethostbyname", lambda _: "93.184.216.34")
     def mock_urlopen(*args, **kwargs):
         raise urllib.error.HTTPError(url="", code=404, msg="Not Found", hdrs=None, fp=None)  # type: ignore
 
@@ -215,6 +216,7 @@ def test_url_404(monkeypatch):
 
 
 def test_oversized_url_response(monkeypatch):
+    monkeypatch.setattr("socket.gethostbyname", lambda _: "93.184.216.34")
     mock_response = MagicMock()
     mock_response.getcode.return_value = 200
     mock_response.headers = {"Content-Length": "99999"}

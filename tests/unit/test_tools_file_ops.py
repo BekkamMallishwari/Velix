@@ -154,19 +154,20 @@ def test_write_file_failure_no_corruption(tmp_path, monkeypatch):
     target = workspace / "test.txt"
     target.write_text("initial content")
 
-    # Mock write_text to raise an exception
-    def mock_write_text(*args, **kwargs):
+    # Fail after the temporary file has been written, before replacement.
+    import velix_agent.tools.guarded_io as guarded_io
+
+    def fail_fsync(_fd):
         raise OSError("Disk full")
 
-    import pathlib
-
-    monkeypatch.setattr(pathlib.Path, "write_text", mock_write_text)
+    monkeypatch.setattr(guarded_io.os, "fsync", fail_fsync)
 
     tool = WriteFileTool(workspace_root=workspace)
     res = tool.execute(file_path="test.txt", content="new content")
     assert res.status == "error"
     assert "Unexpected error" in res.error
     assert target.read_text() == "initial content"
+    assert list(workspace.glob(".test.txt.*")) == []
 
 
 def test_edit_file_empty_replacement(tmp_path):
@@ -195,17 +196,19 @@ def test_edit_file_failure_unchanged(tmp_path, monkeypatch):
     target = workspace / "test.txt"
     target.write_text("hello world")
 
-    def mock_write_text(*args, **kwargs):
-        raise OSError("Disk full")
+    # Fail at the atomic replacement boundary; the original must remain intact.
+    import velix_agent.tools.guarded_io as guarded_io
 
-    import pathlib
+    def fail_replace(_source, _destination):
+        raise OSError("replacement failed")
 
-    monkeypatch.setattr(pathlib.Path, "write_text", mock_write_text)
+    monkeypatch.setattr(guarded_io.os, "replace", fail_replace)
 
     tool = EditFileTool(workspace_root=workspace)
     res = tool.execute(file_path="test.txt", old_text="world", new_text="universe")
     assert res.status == "error"
     assert target.read_text() == "hello world"
+    assert list(workspace.glob(".test.txt.*")) == []
 
 
 def test_edit_file_unicode(tmp_path):

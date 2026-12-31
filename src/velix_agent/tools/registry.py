@@ -39,6 +39,7 @@ def create_default_tool_registry(
     Binds file tools and command execution directly to the given workspace root,
     which may be either the primary host workspace or an isolated shadow workspace.
     """
+    from velix_agent.tools.analyze_repository import AnalyzeRepositoryTool
     from velix_agent.tools.delete_memory import DeleteMemoryTool
     from velix_agent.tools.edit_file import EditFileTool
     from velix_agent.tools.list_directory import ListDirectoryTool
@@ -51,6 +52,7 @@ def create_default_tool_registry(
 
     root = Path(workspace_root).resolve()
     registry = ToolRegistry()
+    registry.register(AnalyzeRepositoryTool(root))
     registry.register(ReadFileTool(root))
     registry.register(WriteFileTool(root))
     registry.register(EditFileTool(root))
@@ -66,4 +68,3 @@ def create_default_tool_registry(
         registry.register(DeleteMemoryTool(memory_store))
 
     return registry
-

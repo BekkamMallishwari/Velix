@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 from velix_agent.analysis.models import AnalysisResult
 from velix_agent.orchestrator.verification import VerificationResult
@@ -37,6 +38,7 @@ class StepExecutionResult:
     error: str | None = None
     tool_call_count: int = 0
     verification: VerificationResult | None = None
+    execution_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

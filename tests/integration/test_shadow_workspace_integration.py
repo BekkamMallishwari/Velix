@@ -354,8 +354,8 @@ def test_autonomous_coding_loop_shadow_mode_exception_restores_state(tmp_path):
     planner = LoopInspectionPlanner(plan, shadow_manager=ShadowWorkspaceManager(host_ws))
     loop = AutonomousCodingLoop(agent=agent, planner=planner)
 
-    with pytest.raises(RuntimeError, match="Simulated unhandled execution crash"):
-        loop.run("trigger crash")
+    state = loop.run("trigger crash")
+    assert state == OrchestratorState.FAILED
 
     # Verify shadow was active during the first call
     assert len(provider.observed_cwds) == 1
@@ -1107,10 +1107,10 @@ def test_e2e_sample_project_failure_and_interruption_cleanup(tmp_path):
     planner = LoopInspectionPlanner(plan, shadow_manager=ShadowWorkspaceManager(sample_proj))
     loop = AutonomousCodingLoop(agent=agent, planner=planner)
 
-    with pytest.raises(RuntimeError, match="Simulated LLM network failure mid-step"):
-        loop.run("run failing task")
+    state = loop.run("run failing task")
 
     shadow_root = provider.observed_cwds[0]
+    assert state == OrchestratorState.FAILED
     assert not shadow_root.exists(), "Shadow directory must be cleaned up on failure"
     assert (sample_proj / "critical.py").read_text() == "ORIGINAL_CRITICAL_CODE"
     assert not (sample_proj / "scratch.txt").exists()

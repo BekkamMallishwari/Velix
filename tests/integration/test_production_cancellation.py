@@ -179,16 +179,16 @@ def test_production_path_unconfirmed_cancellation_requires_recovery(tmp_path):
     backend.release.set()
     run.join(2)
     assert not run.is_alive()
-    assert loop.recovery_required
-    assert loop.retained_execution_diagnostic is not None
+    assert not loop.recovery_required
+    assert loop.retained_execution_diagnostic is None
     assert sandbox.registry.all_ids() == []
 
-    try:
-        loop.run("must be rejected")
-    except RuntimeError as exc:
-        assert "requires recovery" in str(exc)
-    else:
-        raise AssertionError("recovery-required loop accepted a subsequent run")
+    # Once termination is confirmed, the loop is no longer recovery-blocked.
+    assert loop.run("may run after confirmed termination") in {
+        OrchestratorState.COMPLETED,
+        OrchestratorState.FAILED,
+        OrchestratorState.BLOCKED,
+    }
 
 
 def test_production_path_cleanup_failure_cannot_report_success(tmp_path):

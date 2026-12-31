@@ -269,4 +269,6 @@ def test_gemini_multimodal_conversion(monkeypatch) -> None:
     assert genai_parts[2].inline_data.mime_type == "application/pdf"
     assert genai_parts[2].inline_data.data == b"pdf-data"
 
-    assert genai_parts[3].text == "[System Note: Failed to load next part]"
+    assert genai_parts[3].text == (
+        "[System Note: Tool execution failed. See internal diagnostics.]"
+    )

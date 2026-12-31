@@ -1,6 +1,6 @@
 """Evidence-based verification for completed orchestration steps."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from threading import Event
 from typing import Protocol
@@ -20,10 +20,13 @@ class VerificationStatus(StrEnum):
 class VerificationResult:
     status: VerificationStatus
     reason: str
+    evidence: dict[str, object] = field(default_factory=dict)
 
 
 class StepVerifier(Protocol):
-    def verify(self, step: TaskStep) -> VerificationResult: ...
+    def verify(
+        self, step: TaskStep, execution_metadata: dict[str, object] | None = None
+    ) -> VerificationResult: ...
 
 
 class EvidenceVerifier:
@@ -42,17 +45,29 @@ class EvidenceVerifier:
     def _cancelled(self) -> bool:
         return self.cancellation is not None and self.cancellation.is_set()
 
-    def verify(self, step: TaskStep) -> VerificationResult:
+    def verify(
+        self, step: TaskStep, execution_metadata: dict[str, object] | None = None
+    ) -> VerificationResult:
+        metadata = execution_metadata or {}
+        if metadata.get("change_tracking_complete") is False or metadata.get(
+            "ownership_unresolved"
+        ) is True:
+            return VerificationResult(
+                VerificationStatus.INCONCLUSIVE,
+                "Workspace change ownership is unresolved; verification cannot make a safe claim.",
+                {"step_id": step.step_id, "tracking_complete": False},
+            )
         if not step.success_criteria:
             return VerificationResult(
                 VerificationStatus.INCONCLUSIVE,
                 "No explicit success criteria; independent verification is unavailable.",
+                {"step_id": step.step_id, "verification_steps": len(step.verification_steps)},
             )
 
         try:
             root = self.workspace_context.require_active() if self.workspace_context else None
         except (OSError, RuntimeError, ValueError):
-            return VerificationResult(
+                return VerificationResult(
                 VerificationStatus.INCONCLUSIVE, "Active workspace is unavailable."
             )
 
@@ -111,4 +126,18 @@ class EvidenceVerifier:
             )
         if self._cancelled():
             return VerificationResult(VerificationStatus.INCONCLUSIVE, "Verification cancelled.")
-        return VerificationResult(VerificationStatus.VERIFIED, "All success criteria verified.")
+        changed_files: list[str] = []
+        for key in ("created_files", "modified_files", "deleted_files"):
+            values = metadata.get(key, [])
+            if isinstance(values, list):
+                changed_files.extend(path for path in values if isinstance(path, str))
+        return VerificationResult(
+            VerificationStatus.VERIFIED,
+            "All success criteria verified.",
+            {
+                "step_id": step.step_id,
+                "changed_files": changed_files[:50],
+                "expected_outcomes": len(step.expected_outcomes),
+                "verification_steps": len(step.verification_steps),
+            },
+        )

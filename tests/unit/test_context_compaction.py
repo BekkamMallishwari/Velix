@@ -127,6 +127,7 @@ def test_compact_context_preserves_error_evidence() -> None:
     conv = [system_msg, task_msg, failed_tool, *padding, *recent]
     compacted = compact_context(conv, max_chars=2000, preserve_recent=1)
 
-    # Error evidence must be mentioned in the compacted action summary
+    # Provider-sensitive error text must not be mentioned in model context.
     summary_msg = next(m for m in compacted if "[Context Compaction:" in str(m.content))
-    assert "AssertionError: 4 != 5" in str(summary_msg.content)
+    assert "AssertionError: 4 != 5" not in str(summary_msg.content)
+    assert "Tool execution failed" in str(summary_msg.content)

@@ -1,14 +1,26 @@
 """OpenAI provider implementation."""
 
 import base64
+import json
 import time
 from typing import TYPE_CHECKING, Any
 
 import openai
 
-from velix_agent.core.message import DocumentPart, ErrorPart, ImagePart, Message, TextPart
+from velix_agent.core.message import (
+    DocumentPart,
+    ErrorPart,
+    ImagePart,
+    Message,
+    TextPart,
+    ToolResultPart,
+)
 from velix_agent.core.response import AgentResponse
 from velix_agent.providers.base import Provider
+from velix_agent.providers.serialization import (
+    project_tool_result_for_provider,
+    provider_safe_error,
+)
 
 if TYPE_CHECKING:
     from velix_agent.tools.base import Tool
@@ -68,7 +80,23 @@ class OpenAIProvider(Provider):
                                 "OpenAI provider currently does not support DocumentPart directly."
                             )
                         elif isinstance(part, ErrorPart):
-                            parts.append({"type": "text", "text": f"[System Note: {part.error}]"})
+                            parts.append(
+                                {
+                                    "type": "text",
+                                    "text": f"[System Note: {provider_safe_error(part.error)}]",
+                                }
+                            )
+                        elif isinstance(part, ToolResultPart):
+                            parts.append(
+                                {
+                                    "type": "text",
+                                    "text": json.dumps(
+                                        project_tool_result_for_provider(
+                                            part.tool_name, part.data, part.error
+                                        )
+                                    ),
+                                }
+                            )
                     openai_messages.append(
                         {"role": "user" if msg.role == "user" else "assistant", "content": parts}
                     )

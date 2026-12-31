@@ -2,6 +2,7 @@
 
 from threading import Lock, RLock
 from typing import Any, ClassVar, Protocol
+from uuid import uuid4
 
 from velix_agent.analysis.models import AnalysisResult, ResultClassification
 from velix_agent.core.cancellation import CancellationContext
@@ -17,6 +18,7 @@ from velix_agent.orchestrator.verification import (
     VerificationStatus,
 )
 from velix_agent.planning.models import StepStatus, TaskPlan, TaskStep
+from velix_agent.providers.serialization import provider_safe_retry_context
 from velix_agent.runtime.manager import RuntimeManager
 from velix_agent.sandbox.manager import SandboxManager
 from velix_agent.workspace.models import WorkspaceContext
@@ -30,10 +32,14 @@ class OrchestratorController:
     CANCELLATION_GRACE_SECONDS = 2.0
     _LEGAL_TRANSITIONS: ClassVar[dict[OrchestratorState, set[OrchestratorState]]] = {
         OrchestratorState.IDLE: {
-            OrchestratorState.PLANNING, OrchestratorState.READY, OrchestratorState.CANCELLED
+            OrchestratorState.PLANNING,
+            OrchestratorState.READY,
+            OrchestratorState.CANCELLED,
         },
         OrchestratorState.PLANNING: {
-            OrchestratorState.READY, OrchestratorState.FAILED, OrchestratorState.CANCELLED
+            OrchestratorState.READY,
+            OrchestratorState.FAILED,
+            OrchestratorState.CANCELLED,
         },
         OrchestratorState.READY: {
             OrchestratorState.EXECUTING,
@@ -73,7 +79,7 @@ class OrchestratorController:
             OrchestratorState.CANCELLED,
             OrchestratorState.CANCELLATION_FAILED,
         },
-        OrchestratorState.CANCELLATION_FAILED: set(),
+        OrchestratorState.CANCELLATION_FAILED: {OrchestratorState.CANCELLED},
     }
 
     def __init__(
@@ -95,7 +101,7 @@ class OrchestratorController:
         self.propagate_executor_exceptions = False
         self.max_step_retries = max_step_retries
         self.context = OrchestratorContext(
-            plan_id="plan_1", orchestrator_state=OrchestratorState.READY
+            plan_id=f"execution-{uuid4().hex}", orchestrator_state=OrchestratorState.READY
         )
         self._lock = RLock()
         self._step_admission = Lock()
@@ -104,6 +110,7 @@ class OrchestratorController:
 
         if limits is None:
             from velix_agent.orchestrator.models import ExecutionLimits
+
             limits = ExecutionLimits()
         self.limits = limits
         self.workspace_context = workspace_context
@@ -112,6 +119,7 @@ class OrchestratorController:
         )
 
         from velix_agent.core.protections import ExecutionBudget
+
         self.budget = ExecutionBudget(
             max_tool_invocations=self.limits.max_tool_invocations,
             max_time_seconds=self.limits.max_time_seconds,
@@ -132,7 +140,74 @@ class OrchestratorController:
                 return
             if state not in self._LEGAL_TRANSITIONS[current]:
                 raise ValueError(f"Invalid orchestrator transition: {current} -> {state}")
+            if state in self._terminal_states():
+                self.validate_invariants(require_terminal=True)
             self.context.orchestrator_state = state
+
+    @staticmethod
+    def _terminal_states() -> set[OrchestratorState]:
+        return {
+            OrchestratorState.BLOCKED,
+            OrchestratorState.COMPLETED,
+            OrchestratorState.FAILED,
+            OrchestratorState.CANCELLED,
+        }
+
+    def validate_invariants(self, require_terminal: bool = False) -> None:
+        """Validate step status/index invariants and active-step ownership.
+
+        ``CANCELLATION_FAILED`` is intentionally not a normal terminal state:
+        it may retain one ``IN_PROGRESS`` step and its ``current_step_id`` while
+        termination ownership is unresolved.  All other terminal states must
+        have no active step when ``require_terminal`` is true.
+        """
+        with self._lock:
+            steps = {step.step_id: step for step in self.plan.steps}
+            if len(steps) != len(self.plan.steps):
+                raise ValueError("Task plan contains duplicate step IDs")
+
+            lists = (
+                self.context.completed_steps,
+                self.context.failed_steps,
+                self.context.blocked_steps,
+            )
+            seen: set[str] = set()
+            for ids in lists:
+                if len(ids) != len(set(ids)) or any(step_id not in steps for step_id in ids):
+                    raise ValueError("Step bookkeeping contains invalid IDs")
+                if seen.intersection(ids):
+                    raise ValueError("Step appears in multiple bookkeeping lists")
+                seen.update(ids)
+
+            for status, ids in (
+                (StepStatus.COMPLETED, self.context.completed_steps),
+                (StepStatus.FAILED, self.context.failed_steps),
+                (StepStatus.BLOCKED, self.context.blocked_steps),
+            ):
+                actual = {step_id for step_id, step in steps.items() if step.status == status}
+                if actual != set(ids):
+                    raise ValueError(f"Bookkeeping does not match {status} step statuses")
+
+            in_progress = [
+                step.step_id
+                for step in steps.values()
+                if step.status == StepStatus.IN_PROGRESS
+            ]
+            if self.context.current_step_id not in (None, *in_progress):
+                raise ValueError("current_step_id does not identify an IN_PROGRESS step")
+            if len(in_progress) > 1 or (
+                in_progress and self.context.current_step_id != in_progress[0]
+            ):
+                raise ValueError("Exactly one active step must match current_step_id")
+            if require_terminal and (in_progress or self.context.current_step_id is not None):
+                raise ValueError("Terminal orchestrator state retains an active step")
+
+            if (
+                self.context.orchestrator_state == OrchestratorState.CANCELLATION_FAILED
+                and self.context.current_step_id is not None
+                and not in_progress
+            ):
+                raise ValueError("Unresolved cancellation must retain an active step")
 
     def cancel(self) -> None:
         """Cancel execution of the plan."""
@@ -148,20 +223,20 @@ class OrchestratorController:
                 OrchestratorState.FAILED,
                 OrchestratorState.BLOCKED,
                 OrchestratorState.CANCELLED,
-                OrchestratorState.CANCELLATION_FAILED,
             ):
                 return
             active_id = self.context.current_step_id
-            if active_id:
-                for step in self.plan.steps:
-                    if step.step_id == active_id:
-                        step.status = StepStatus.CANCELLED
-                        break
             if termination_confirmed or not self.cancellation_context.has_active_execution:
+                if active_id:
+                    for step in self.plan.steps:
+                        if step.step_id == active_id:
+                            step.transition_to(StepStatus.CANCELLED)
+                            break
                 self.context.current_step_id = None
                 self._transition_to(OrchestratorState.CANCELLED)
             else:
-                self.context.current_step_id = None
+                # Keep the active step and current_step_id as ownership
+                # evidence: the executor may still be running.
                 self._transition_to(OrchestratorState.CANCELLATION_FAILED)
 
     def _is_cancelled(self) -> bool:
@@ -192,6 +267,13 @@ class OrchestratorController:
             if (
                 step.step_id in self.context.failed_steps
                 or step.step_id in self.context.blocked_steps
+                or step.status
+                in (
+                    StepStatus.COMPLETED,
+                    StepStatus.FAILED,
+                    StepStatus.BLOCKED,
+                    StepStatus.CANCELLED,
+                )
             ):
                 continue
 
@@ -282,7 +364,7 @@ class OrchestratorController:
                 return
             self.context.current_step_id = next_step.step_id
             self._transition_to(OrchestratorState.EXECUTING)
-            next_step.status = StepStatus.IN_PROGRESS
+            next_step.transition_to(StepStatus.IN_PROGRESS)
 
             self.context.total_step_attempts += 1
             attempts = self.context.step_attempts.get(next_step.step_id, 0)
@@ -291,8 +373,10 @@ class OrchestratorController:
         if attempts > 0:
             for res in reversed(self.context.execution_history):
                 if res.step_id == next_step.step_id:
-                    err = res.error or "Unknown error"
-                    reason = res.analysis.reason if res.analysis else "Unknown reason"
+                    err = provider_safe_retry_context(res.error)
+                    reason = provider_safe_retry_context(
+                        res.analysis.reason if res.analysis else None
+                    )
                     next_step.retry_context = (
                         f"Previous attempt {attempts} failed.\n"
                         f"Failure reason: {reason}\n"
@@ -307,22 +391,8 @@ class OrchestratorController:
             self.cancel()
             raise
         except Exception as exc:
-            if self.propagate_executor_exceptions:
-                raise
-            # Do not copy exception text: provider/tool errors can contain secrets.
-            result = StepExecutionResult(
-                step_id=next_step.step_id,
-                analysis=AnalysisResult(
-                    classification=ResultClassification.UNKNOWN_FAILURE,
-                    reason=f"Unexpected executor failure ({type(exc).__name__}).",
-                    retryable=False,
-                    security_blocked=False,
-                    resource_limited=False,
-                    timeout=False,
-                    exit_code=1,
-                ),
-                error=f"Unexpected executor failure ({type(exc).__name__}).",
-            )
+            self._finalize_executor_exception(next_step, exc)
+            return
 
         if self._stop_if_cancelled():
             return
@@ -340,6 +410,48 @@ class OrchestratorController:
         with self._lock:
             if not self._is_cancelled():
                 self.context.current_step_id = None
+
+    def _finalize_executor_exception(
+        self, step: TaskStep, exc: Exception
+    ) -> None:
+        """Finalize an ordinary executor exception without leaking its payload.
+
+        Process-level exceptions are handled separately by ``_step_impl``.  For
+        ordinary exceptions, record a sanitized attempt before deciding whether
+        cancellation ownership makes a normal failure unsafe to claim.
+        """
+        exception_name = type(exc).__name__
+        result = StepExecutionResult(
+            step_id=step.step_id,
+            analysis=AnalysisResult(
+                classification=ResultClassification.UNKNOWN_FAILURE,
+                reason=f"Unexpected executor failure ({exception_name}).",
+                retryable=False,
+                security_blocked=False,
+                resource_limited=False,
+                timeout=False,
+                exit_code=1,
+            ),
+            error=f"Unexpected executor failure ({exception_name}).",
+            execution_metadata={"exception_type": exception_name},
+        )
+
+        with self._lock:
+            self.context.execution_history.append(result)
+            if len(self.context.execution_history) > 50:
+                self.context.execution_history.pop(0)
+
+        # If cancellation was requested, or execution ownership is still
+        # unresolved, cancellation remains authoritative.  In particular, do
+        # not report FAILED while an active execution may still be running.
+        if self._is_cancelled() or (
+            self.cancellation_context.has_active_execution
+            and not self.cancellation_context.termination_confirmed
+        ):
+            self.cancel()
+            return
+
+        self._fail_step(step)
 
     def run(self) -> None:
         """Run the orchestrator until terminal state."""
@@ -368,7 +480,14 @@ class OrchestratorController:
             if self._stop_if_cancelled():
                 return
             try:
-                verification = self.verifier.verify(step)
+                verifier_with_context = self.verifier.verify
+                try:
+                    verification = verifier_with_context(
+                        step, dict(result.execution_metadata)
+                    )
+                except TypeError:
+                    # Preserve compatibility with existing one-argument verifiers.
+                    verification = verifier_with_context(step)
             except (KeyboardInterrupt, SystemExit):
                 self.cancel()
                 raise
@@ -379,15 +498,22 @@ class OrchestratorController:
                     f"Verification unavailable ({type(exc).__name__}).",
                 )
             result.verification = verification
+            result.execution_metadata["verification"] = {
+                "status": verification.status.value,
+                "reason": verification.reason[:500],
+                "evidence": dict(verification.evidence),
+            }
             if self._stop_if_cancelled():
                 return
             if verification.status == VerificationStatus.VERIFIED:
+                self._before_step_completion(step, verification)
                 self._complete_step(step)
             elif verification.status == VerificationStatus.INCONCLUSIVE:
                 result.error = "Verification inconclusive."
                 result.analysis.classification = ResultClassification.NON_RETRYABLE_FAILURE
                 result.analysis.reason = "Verification inconclusive."
                 self._fail_step(step)
+
             else:
                 result.error = "Verification failed."
                 result.analysis.classification = ResultClassification.RETRYABLE_FAILURE
@@ -407,17 +533,20 @@ class OrchestratorController:
                 if attempts <= self.max_step_retries:
                     self._transition_to(OrchestratorState.RETRYING)
                     if not self._is_cancelled():
-                        step.status = StepStatus.READY
+                        step.transition_to(StepStatus.READY)
                 else:
                     self._fail_step(step)
         else:
             self._fail_step(step)
 
+    def _before_step_completion(self, _step: TaskStep, _verification: VerificationResult) -> None:
+        """Synchronization seam immediately before completion bookkeeping."""
+
     def _complete_step(self, step: TaskStep) -> None:
         with self._lock:
             if self._is_cancelled():
                 return
-            step.status = StepStatus.COMPLETED
+            step.transition_to(StepStatus.COMPLETED)
             if step.step_id not in self.context.completed_steps:
                 self.context.completed_steps.append(step.step_id)
             if step.step_id in self.context.failed_steps:
@@ -432,20 +561,22 @@ class OrchestratorController:
         with self._lock:
             if self._is_cancelled():
                 return
-            step.status = StepStatus.BLOCKED
+            step.transition_to(StepStatus.BLOCKED)
             if step.step_id not in self.context.blocked_steps:
                 self.context.blocked_steps.append(step.step_id)
             self.context.completed_steps = [
                 x for x in self.context.completed_steps if x != step.step_id
             ]
             self.context.failed_steps = [x for x in self.context.failed_steps if x != step.step_id]
+            if self.context.current_step_id == step.step_id:
+                self.context.current_step_id = None
             self._transition_to(OrchestratorState.BLOCKED)
 
     def _fail_step(self, step: TaskStep) -> None:
         with self._lock:
             if self._is_cancelled():
                 return
-            step.status = StepStatus.FAILED
+            step.transition_to(StepStatus.FAILED)
             if step.step_id not in self.context.failed_steps:
                 self.context.failed_steps.append(step.step_id)
             self.context.completed_steps = [
@@ -454,4 +585,6 @@ class OrchestratorController:
             self.context.blocked_steps = [
                 x for x in self.context.blocked_steps if x != step.step_id
             ]
+            if self.context.current_step_id == step.step_id:
+                self.context.current_step_id = None
             self._transition_to(OrchestratorState.FAILED)

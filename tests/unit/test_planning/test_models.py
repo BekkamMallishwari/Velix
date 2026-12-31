@@ -1,6 +1,6 @@
 import pytest
 
-from velix_agent.planning.models import TaskPlan, TaskStep
+from velix_agent.planning.models import StepStatus, TaskPlan, TaskStep
 
 
 def test_task_step_validation() -> None:
@@ -19,6 +19,19 @@ def test_task_step_validation() -> None:
     # Too many dependencies
     with pytest.raises(ValueError, match="Too many dependencies"):
         TaskStep(step_id="1", title="title", description="desc", dependencies=["dep"] * 21)
+
+
+def test_task_step_legal_and_illegal_transitions() -> None:
+    step = TaskStep(step_id="1", title="title", description="desc")
+    step.transition_to(StepStatus.READY)
+    step.transition_to(StepStatus.IN_PROGRESS)
+    step.transition_to(StepStatus.FAILED)
+    step.transition_to(StepStatus.READY)
+    step.transition_to(StepStatus.IN_PROGRESS)
+    step.transition_to(StepStatus.COMPLETED)
+
+    with pytest.raises(ValueError, match="Invalid task-step transition"):
+        step.transition_to(StepStatus.FAILED)
 
 
 def test_task_plan_validation() -> None:

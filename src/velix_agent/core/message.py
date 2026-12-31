@@ -65,6 +65,7 @@ class ToolResultPart(MessagePart):
     data: Any = None
     error: str | None = None
     tool_call_id: str | None = None
+    internal_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

@@ -347,11 +347,19 @@ def test_tool_result_part_in_user_message_becomes_function_response_part(monkeyp
     assert isinstance(fr_part, types.Part)
     assert fr_part.function_response is not None
     assert fr_part.function_response.name == "list_directory"
-    assert fr_part.function_response.response == {"result": {"items": ["a", "b"]}}
+    assert fr_part.function_response.response == {
+        "result": {
+            "items": [
+                {"name": "a", "type": "unknown"},
+                {"name": "b", "type": "unknown"},
+            ],
+            "has_more": False,
+        }
+    }
 
 
 def test_tool_result_error_serialised_correctly(monkeypatch):
-    """ToolResultPart with an error becomes {\"error\": ...} in function_response."""
+    """Tool errors use the fixed provider-safe diagnostic contract."""
     provider, mock_client = _make_provider(monkeypatch)
     mock_client.models.generate_content.return_value = _mock_response(text="sorry")
 
@@ -372,7 +380,10 @@ def test_tool_result_error_serialised_correctly(monkeypatch):
     call_args = mock_client.models.generate_content.call_args
     contents = call_args[1]["contents"]
     fr = contents[2].parts[0].function_response
-    assert fr.response == {"error": "Access denied"}
+    assert fr.response == {
+        "error": "Tool execution failed. See internal diagnostics.",
+        "details": {"failure_category": "tool_error"},
+    }
 
 
 # ---------------------------------------------------------------------------

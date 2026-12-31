@@ -1,5 +1,11 @@
 """Workspace package providing shadow isolation and safe file management."""
 
+from velix_agent.workspace.change_tracker import (
+    ChangeReport,
+    FileState,
+    WorkspaceChangeTracker,
+    WorkspaceSnapshot,
+)
 from velix_agent.workspace.models import (
     ApplyFailedError,
     ApplyResult,
@@ -28,9 +34,11 @@ from velix_agent.workspace.session import (
 __all__ = [
     "ApplyFailedError",
     "ApplyResult",
+    "ChangeReport",
     "ConflictError",
     "FileChangeType",
     "FileDiff",
+    "FileState",
     "SeedError",
     "SeedErrorKind",
     "SeedLimitExceeded",
@@ -38,8 +46,10 @@ __all__ = [
     "SeedingFailedError",
     "ShadowWorkspaceManager",
     "ShadowWorkspaceSession",
+    "WorkspaceChangeTracker",
     "WorkspaceContext",
     "WorkspaceDiff",
+    "WorkspaceSnapshot",
     "apply_changes",
     "compute_file_hash",
     "diff_workspaces",
