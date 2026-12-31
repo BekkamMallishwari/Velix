@@ -18,6 +18,10 @@ from velix_agent.core.message import (
 )
 from velix_agent.core.response import AgentResponse
 from velix_agent.providers.base import Provider
+from velix_agent.providers.serialization import (
+    project_tool_result_for_provider,
+    provider_safe_error,
+)
 
 if TYPE_CHECKING:
     from velix_agent.tools.base import Tool
@@ -82,7 +86,12 @@ class OpenRouterProvider(Provider):
                                 "OpenRouter provider does not support DocumentPart."
                             )
                         elif isinstance(part, ErrorPart):
-                            parts.append({"type": "text", "text": f"[System Note: {part.error}]"})
+                            parts.append(
+                                {
+                                    "type": "text",
+                                    "text": f"[System Note: {provider_safe_error(part.error)}]",
+                                }
+                            )
                         elif isinstance(part, ToolCallPart):
                             if (
                                 part.provider_metadata
@@ -104,11 +113,10 @@ class OpenRouterProvider(Provider):
                                 )
                         elif isinstance(part, ToolResultPart):
                             is_tool_result = True
-                            content_str = (
-                                json.dumps(part.data)
-                                if part.error is None
-                                else json.dumps({"error": part.error})
+                            content_value = project_tool_result_for_provider(
+                                part.tool_name, part.data, part.error
                             )
+                            content_str = json.dumps(content_value)
                             openai_messages.append(
                                 {
                                     "role": "tool",

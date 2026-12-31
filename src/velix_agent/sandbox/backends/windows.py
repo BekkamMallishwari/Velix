@@ -63,6 +63,19 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
+class JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", wintypes.LARGE_INTEGER),
+        ("TotalKernelTime", wintypes.LARGE_INTEGER),
+        ("ThisPeriodTotalUserTime", wintypes.LARGE_INTEGER),
+        ("ThisPeriodTotalKernelTime", wintypes.LARGE_INTEGER),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
 # Constants
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x0008
@@ -70,6 +83,7 @@ JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x0100
 JOB_OBJECT_LIMIT_JOB_MEMORY = 0x0200
 
 JobObjectExtendedLimitInformation = 9
+JobObjectBasicAccountingInformation = 1
 CREATE_SUSPENDED = 0x00000004
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
@@ -151,6 +165,12 @@ if platform.system() == "Windows":
         ctypes.c_int,
         ctypes.c_void_p,
         wintypes.DWORD,
+    ]
+    QueryInformationJobObject = kernel32.QueryInformationJobObject
+    QueryInformationJobObject.restype = wintypes.BOOL
+    QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
     ]
 
     AssignProcessToJobObject = kernel32.AssignProcessToJobObject
@@ -244,6 +264,7 @@ if platform.system() == "Windows":
 else:
     CreateJobObjectW = None  # type: ignore[assignment]
     SetInformationJobObject = None  # type: ignore[assignment]
+    QueryInformationJobObject = None  # type: ignore[assignment]
     AssignProcessToJobObject = None  # type: ignore[assignment]
     TerminateJobObject = None  # type: ignore[assignment]
     CloseHandle = None  # type: ignore[assignment]
@@ -592,6 +613,36 @@ class WindowsSandboxBackend(SandboxBackend):
             else:
                 truncated_flag[0] = True
 
+    @staticmethod
+    def _wait_for_job_termination(job: int, timeout: float = 5.0) -> None:
+        # The backend rejects non-Windows hosts; this guard only supports tests
+        # that monkeypatch platform.system without loading Win32 APIs.
+        if QueryInformationJobObject is None:
+            return
+        deadline = time.monotonic() + timeout
+        while True:
+            accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+            returned = wintypes.DWORD()
+            if not QueryInformationJobObject(
+                job,
+                JobObjectBasicAccountingInformation,
+                ctypes.byref(accounting),
+                ctypes.sizeof(accounting),
+                ctypes.byref(returned),
+            ):
+                err = ctypes.GetLastError()  # type: ignore[attr-defined]
+                raise SandboxError(
+                    f"Failed to query Job Object process count. Error: {err}"
+                )
+            if accounting.ActiveProcesses == 0:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SandboxError(
+                    "Timed out confirming termination of all Job Object processes"
+                )
+            time.sleep(min(0.05, remaining))
+
     def execute(
         self,
         command: list[str],
@@ -694,9 +745,18 @@ class WindowsSandboxBackend(SandboxBackend):
             # Check if cancelled before resuming
             if cancel_event is not None and cancel_event.is_set():
                 process.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired):
+                try:
                     process.wait(timeout=2.0)
-                CloseHandle(job)
+                except subprocess.TimeoutExpired as exc:
+                    raise SandboxError(
+                        "Failed to confirm termination of suspended process after cancellation"
+                    ) from exc
+                if process.poll() is None:
+                    raise SandboxError(
+                        "Failed to confirm termination of suspended process after cancellation"
+                    )
+                # The finally block owns the Job Object handle and performs its
+                # termination/close cleanup exactly once.
                 return SandboxResult(
                     stdout="",
                     stderr="Execution cancelled before starting.",
@@ -715,6 +775,28 @@ class WindowsSandboxBackend(SandboxBackend):
                     process.wait(timeout=2.0)
                 raise SandboxError(
                     f"Failed to assign process to Job Object. Error: {ctypes.GetLastError()}"  # type: ignore[attr-defined]
+                )
+
+            # Cancellation may arrive while the process is being assigned. Keep
+            # the process suspended until this final pre-resume check succeeds.
+            if cancel_event is not None and cancel_event.is_set():
+                process.kill()
+                try:
+                    process.wait(timeout=2.0)
+                except subprocess.TimeoutExpired as exc:
+                    raise SandboxError(
+                        "Failed to confirm termination of suspended process after cancellation"
+                    ) from exc
+                if process.poll() is None:
+                    raise SandboxError(
+                        "Failed to confirm termination of suspended process after cancellation"
+                    )
+                return SandboxResult(
+                    stdout="",
+                    stderr="Execution cancelled before starting.",
+                    exit_code=-2,
+                    command=command,
+                    cancelled=True,
                 )
 
             # Job assignment succeeded, resume process
@@ -896,6 +978,12 @@ class WindowsSandboxBackend(SandboxBackend):
                         )
             except Exception as exc:
                 if cleanup_error is None:
+                    cleanup_error = exc
+
+            if cleanup_error is None:
+                try:
+                    self._wait_for_job_termination(job)
+                except Exception as exc:
                     cleanup_error = exc
 
             try:

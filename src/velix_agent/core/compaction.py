@@ -6,6 +6,7 @@ import json
 
 from velix_agent.core.logging import get_logger
 from velix_agent.core.message import Message, TextPart, ToolCallPart, ToolResultPart
+from velix_agent.providers.serialization import normalize_provider_value, provider_safe_error
 
 logger = get_logger("core.compaction")
 
@@ -26,13 +27,13 @@ def calculate_message_size(message: Message) -> int:
                 total += len(part.tool_name) + len(json.dumps(part.args))
             elif isinstance(part, ToolResultPart):
                 if part.error:
-                    total += len(part.error)
+                    total += len(provider_safe_error(part.error))
                 if part.data is not None:
-                    total += len(str(part.data))
+                    total += len(json.dumps(normalize_provider_value(part.data), allow_nan=False))
             elif hasattr(part, "text"):
                 total += len(getattr(part, "text", ""))
         return total
-    return len(str(message.content))
+    return len(json.dumps(normalize_provider_value(message.content), allow_nan=False))
 
 
 def calculate_context_size(messages: list[Message]) -> int:
@@ -49,17 +50,13 @@ def _summarize_tool_result(part: ToolResultPart) -> str:
     """Summarize a single ToolResultPart to retain essential outcome."""
     if part.error:
         # Keep the error message since it explains what failed
-        err_snippet = part.error[:200]
-        return f"[Tool '{part.tool_name}' failed: {err_snippet}]"
+        return f"[Tool '{part.tool_name}' failed: {provider_safe_error(part.error)}]"
 
     if isinstance(part.data, dict):
         if "exit_code" in part.data:
             ec = part.data.get("exit_code")
             summary = f"[Tool '{part.tool_name}' exited with code {ec}]"
             # If stderr had error markers, preserve brief notice
-            stderr = part.data.get("stderr", "")
-            if stderr and ec != 0:
-                summary += f" stderr: {stderr[:150]}"
             return summary
         if "content" in part.data:
             return f"[Tool '{part.tool_name}' read file content]"

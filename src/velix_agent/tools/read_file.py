@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from velix_agent.tools.base import Tool, ToolResult
+from velix_agent.tools.guarded_io import content_hash
 
 MAX_READ_FILE_SIZE = 10 * 1024 * 1024  # 10 MB limit to prevent memory exhaustion before truncation
 
@@ -67,8 +68,11 @@ class ReadFileTool(Tool):
                 )
 
             # Read file contents
-            content = target_path.read_text(encoding="utf-8")
-            return ToolResult(status="success", data={"content": content})
+            raw = target_path.read_bytes()
+            content = raw.decode("utf-8")
+            return ToolResult(
+                status="success", data={"content": content, "content_hash": content_hash(raw)}
+            )
 
         except PermissionError as e:
             msg = str(e)

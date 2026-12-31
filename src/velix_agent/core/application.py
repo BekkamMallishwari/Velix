@@ -264,7 +264,7 @@ class AutonomousCodingLoop:
         _notify("planned", f"Created plan with {total_steps} step(s)")
 
         # 2. Setup Step Executor
-        executor = CodingAgent(self.agent)
+        executor: CodingAgent
 
         # 3. Setup Orchestrator
         from velix_agent.orchestrator.models import ExecutionLimits
@@ -282,6 +282,8 @@ class AutonomousCodingLoop:
                 active_root=self.agent.cwd,
                 lifecycle="host",
             )
+
+        executor = CodingAgent(self.agent, workspace_context=workspace_context)
 
         test_runner = None
         if self.planner.sandbox_manager is not None:

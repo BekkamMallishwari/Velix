@@ -309,7 +309,11 @@ class Agent:
                     )
                     tool_results.append(
                         ToolResultPart(
-                            tool_name=tc.tool_name, error=res.error, tool_call_id=tc.id
+                            tool_name=tc.tool_name,
+                            data=res.data,
+                            error=res.error,
+                            tool_call_id=tc.id,
+                            internal_metadata=dict(res.metadata),
                         )
                     )
                 else:
@@ -321,7 +325,8 @@ class Agent:
                     )
                     tool_results.append(
                         ToolResultPart(
-                            tool_name=tc.tool_name, data=res.data, tool_call_id=tc.id
+                            tool_name=tc.tool_name, data=res.data, tool_call_id=tc.id,
+                            internal_metadata=dict(res.metadata),
                         )
                     )
             except TypeError as e:

@@ -9,6 +9,7 @@ import platform
 import subprocess
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -21,8 +22,28 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def cleanup_appcontainer_resources(name: str, sid: ctypes.c_void_p) -> None:
+@dataclass
+class GrantCleanupState:
+    """Shared teardown state between grant and AppContainer fixtures."""
+
+    grant_cleanup_completed: bool = False
+    profile_cleanup_safe: bool = False
+    unresolved_grants: list[str] = field(default_factory=list)
+
+
+def cleanup_appcontainer_resources(
+    name: str, sid: ctypes.c_void_p, cleanup_state: GrantCleanupState | None = None
+) -> None:
     """Release SID and profile, attempting both and reporting all failures."""
+    if cleanup_state is not None and (
+        not cleanup_state.grant_cleanup_completed or not cleanup_state.profile_cleanup_safe
+    ):
+        details = "\n".join(cleanup_state.unresolved_grants) or (
+            "grant cleanup was not explicitly completed successfully"
+        )
+        raise RuntimeError(
+            f"AppContainer cleanup refused for profile {name} SID {sid.value}:\n{details}"
+        )
     failures: list[str] = []
     if sid.value:
         try:
@@ -51,7 +72,12 @@ def native_workspace(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def appcontainer(native_workspace: Path):
+def grant_cleanup_state() -> GrantCleanupState:
+    return GrantCleanupState()
+
+
+@pytest.fixture
+def appcontainer(native_workspace: Path, grant_cleanup_state: GrantCleanupState):
     name = f"VelixAgent.NativeAcl.{uuid.uuid4()}"
     sid = ctypes.c_void_p()
     hr = windows.CreateAppContainerProfile(
@@ -62,13 +88,18 @@ def appcontainer(native_workspace: Path):
     try:
         yield name, sid
     finally:
-        cleanup_appcontainer_resources(name, sid)
+        cleanup_appcontainer_resources(name, sid, grant_cleanup_state)
 
 
 @pytest.fixture
 def grant_tracker(
     request: pytest.FixtureRequest,
+    appcontainer,
+    grant_cleanup_state: GrantCleanupState,
 ) -> Callable[[acl.WorkspaceAclGrant], acl.WorkspaceAclGrant]:
+    # This dependency makes this finalizer run before the AppContainer fixture
+    # can release the SID and delete the original profile.
+    del appcontainer
     grants: list[acl.WorkspaceAclGrant] = []
 
     def register(grant: acl.WorkspaceAclGrant) -> acl.WorkspaceAclGrant:
@@ -76,27 +107,58 @@ def grant_tracker(
         return grant
 
     def finalize() -> None:
-        failures: list[str] = []
-        for grant in reversed(grants):
-            if grant.state == "restored":
-                continue
-            try:
-                acl.restore_workspace_access(grant)
-            except Exception as exc:
-                failures.append(
-                    f"{grant.workspace} state={grant.state} failure={grant.failure!r}: {exc}"
-                )
-        unresolved = [
-            f"{grant.workspace} state={grant.state} failure={grant.failure!r}"
-            for grant in grants
-            if grant.state != "restored"
-        ]
+        failures, unresolved = finalize_grants(grants, grant_cleanup_state)
         if failures or unresolved:
             details = "\n".join(failures + unresolved)
             pytest.fail(f"Unresolved native ACL grants during fixture cleanup:\n{details}")
 
     request.addfinalizer(finalize)
     return register
+
+
+def finalize_grants(
+    grants: list[acl.WorkspaceAclGrant], cleanup_state: GrantCleanupState
+) -> tuple[list[str], list[str]]:
+    """Restore tracked grants and update the shared profile-cleanup gate."""
+    cleanup_state.grant_cleanup_completed = False
+    cleanup_state.profile_cleanup_safe = False
+    cleanup_state.unresolved_grants.clear()
+    failures: list[str] = []
+    for grant in reversed(grants):
+        if grant.state == "restored":
+            continue
+        try:
+            acl.restore_workspace_access(grant)
+        except Exception as exc:
+            failures.append(
+                f"{grant.workspace} state={grant.state} failure={grant.failure!r}: {exc}"
+            )
+    unresolved = [
+        f"{grant.workspace} state={grant.state} failure={grant.failure!r}"
+        for grant in grants
+        if grant.state != "restored"
+    ]
+    cleanup_state.unresolved_grants.extend(failures + unresolved)
+    if not failures and not unresolved:
+        cleanup_state.grant_cleanup_completed = True
+        cleanup_state.profile_cleanup_safe = True
+    return failures, unresolved
+
+
+def finalize_secondary_profile_cleanup(
+    name: str,
+    sid: ctypes.c_void_p,
+    restoration_confirmed: bool,
+    restoration_failure: Exception | None,
+) -> None:
+    """Delete the secondary profile only after ACL restoration is confirmed."""
+    if restoration_confirmed:
+        cleanup_appcontainer_resources(name, sid)
+    else:
+        pytest.fail(
+            "ACL restoration remains unresolved; second AppContainer "
+            f"profile cleanup was not attempted: {restoration_failure!r}"
+        )
 
 
 def test_native_grant_preserves_and_restores_dacl(
@@ -227,16 +289,14 @@ def test_native_concurrent_acl_change_is_not_overwritten(
         except Exception as exc:
             restoration_failure = exc
         finally:
-            if restoration_confirmed:
-                cleanup_appcontainer_resources(second_name, second_sid)
-            else:
-                pytest.fail(
-                    "ACL restoration remains unresolved; second AppContainer "
-                    f"profile cleanup was not attempted: {restoration_failure!r}"
-                )
+            finalize_secondary_profile_cleanup(
+                second_name, second_sid, restoration_confirmed, restoration_failure
+            )
 
 
-def test_native_reparse_point_workspace_is_rejected(tmp_path: Path, appcontainer) -> None:
+def test_native_reparse_point_workspace_is_rejected(
+    tmp_path: Path, appcontainer, grant_tracker
+) -> None:
     _, sid = appcontainer
     target = tmp_path / "target"
     target.mkdir()

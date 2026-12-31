@@ -1,6 +1,5 @@
 """Gemini provider implementation."""
 
-import json
 from typing import TYPE_CHECKING, Any, cast
 
 import google.genai
@@ -17,6 +16,10 @@ from velix_agent.core.message import (
 )
 from velix_agent.core.response import AgentResponse
 from velix_agent.providers.base import Provider
+from velix_agent.providers.serialization import (
+    project_tool_result_for_provider,
+    provider_safe_error,
+)
 
 if TYPE_CHECKING:
     from velix_agent.tools.base import Tool
@@ -70,15 +73,15 @@ def _build_function_declaration(tool: "Tool") -> types.FunctionDeclaration:
     )
 
 
-def _tool_result_to_response_value(data: Any, error: str | None) -> dict[str, Any]:
+def _tool_result_to_response_value(
+    data: Any, error: str | None, tool_name: str = ""
+) -> dict[str, Any]:
     """Serialise a ToolResultPart payload into a dict for Gemini function_response."""
     if error is not None:
-        return {"error": error}
+        return project_tool_result_for_provider(tool_name, data, error)
     # Gemini often expects the response dictionary to contain a 'result' key.
     # We wrap the data inside {"result": ...} consistently.
-    if isinstance(data, dict):
-        return {"result": data}
-    return {"result": json.dumps(data) if data is not None else ""}
+    return project_tool_result_for_provider(tool_name, data)
 
 
 class GeminiProvider(Provider):
@@ -123,7 +126,11 @@ class GeminiProvider(Provider):
                                 types.Part.from_bytes(data=part.data, mime_type=part.mime_type)
                             )
                         elif isinstance(part, ErrorPart):
-                            parts.append(types.Part.from_text(text=f"[System Note: {part.error}]"))
+                            parts.append(
+                                types.Part.from_text(
+                                    text=f"[System Note: {provider_safe_error(part.error)}]"
+                                )
+                            )
                         elif isinstance(part, ToolCallPart):
                             # Assistant requested a tool call — replay as function_call part.
                             if (
@@ -143,7 +150,9 @@ class GeminiProvider(Provider):
                                 parts.append(types.Part(**part_kwargs))
                         elif isinstance(part, ToolResultPart):
                             # Tool result — replay as function_response part.
-                            response_value = _tool_result_to_response_value(part.data, part.error)
+                            response_value = _tool_result_to_response_value(
+                                part.data, part.error, part.tool_name
+                            )
                             fr = types.FunctionResponse(
                                 name=part.tool_name, response=response_value, id=part.tool_call_id
                             )

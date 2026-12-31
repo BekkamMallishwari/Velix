@@ -4,6 +4,7 @@ import logging
 import platform
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -188,6 +189,50 @@ def test_windows_failed_job_assignment_cleanup(
     # Handle must be closed
     assert mock_close_handle.called
     assert mock_close_handle.call_count == 1
+
+
+def test_windows_cancelled_before_resume_uses_common_job_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force_windows(monkeypatch)
+    backend = WindowsSandboxBackend()
+    policy = SandboxPolicy(workspace_root=tmp_path, allow_network=True)
+    cancel_event = threading.Event()
+
+    process = MagicMock()
+    process._handle = 1234
+    process.poll.return_value = -9
+
+    monkeypatch.setattr(windows_backend, "CreateJobObjectW", lambda *args: 5678)
+    monkeypatch.setattr(windows_backend, "SetInformationJobObject", lambda *args: True)
+    def query_job(*args: object) -> bool:
+        info = ctypes.cast(args[2], ctypes.POINTER(
+            windows_backend.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        )).contents
+        info.ActiveProcesses = 0
+        return True
+
+    monkeypatch.setattr(windows_backend, "QueryInformationJobObject", query_job)
+    def assign_process(*args: object) -> bool:
+        cancel_event.set()
+        return True
+
+    monkeypatch.setattr(windows_backend, "AssignProcessToJobObject", assign_process)
+    monkeypatch.setattr(windows_backend, "TerminateJobObject", MagicMock(return_value=True))
+    close_handle = MagicMock(return_value=True)
+    monkeypatch.setattr(windows_backend, "CloseHandle", close_handle)
+    monkeypatch.setattr(windows_backend, "NtResumeProcess", MagicMock())
+    monkeypatch.setattr(windows_backend.subprocess, "Popen", MagicMock(return_value=process))
+
+    result = backend.execute(["cmd.exe"], policy, cancel_event=cancel_event)
+
+    assert result.cancelled is True
+    assert result.exit_code == -2
+    process.kill.assert_called_once()
+    process.wait.assert_called_once_with(timeout=2.0)
+    windows_backend.NtResumeProcess.assert_not_called()
+    windows_backend.TerminateJobObject.assert_called_once_with(5678, 1)
+    close_handle.assert_called_once_with(5678)
 
 
 def test_cross_platform_import() -> None:

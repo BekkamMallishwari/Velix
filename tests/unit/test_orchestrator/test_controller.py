@@ -88,6 +88,37 @@ class BlockingVerifier:
         return VerificationResult(VerificationStatus.VERIFIED, "late evidence")
 
 
+def test_cancellation_between_verifier_return_and_completion_is_terminal() -> None:
+    """Cancellation wins at the explicit hand-off into completion bookkeeping."""
+    plan = TaskPlan(goal="Goal", steps=[TaskStep(step_id="1", title="title", description="desc")])
+    controller = OrchestratorController(
+        plan=plan, executor=MockExecutor({}), verifier=TrustedVerifier()
+    )
+    step = plan.steps[0]
+    result = StepExecutionResult(
+        step_id="1", analysis=create_mock_analysis(ResultClassification.SUCCESS)
+    )
+    completion_entered = Event()
+    release_completion = Event()
+
+    def paused_before_completion(_candidate: TaskStep, _verification) -> None:
+        completion_entered.set()
+        assert release_completion.wait(1)
+
+    controller._before_step_completion = paused_before_completion  # type: ignore[method-assign]
+    worker = Thread(target=lambda: controller._analyze_result(step, result))
+    worker.start()
+    assert completion_entered.wait(1)
+    controller.cancel()
+    release_completion.set()
+    worker.join(1)
+
+    assert not worker.is_alive()
+    assert step.status != StepStatus.COMPLETED
+    assert "1" not in controller.context.completed_steps
+    assert controller.context.orchestrator_state == OrchestratorState.CANCELLED
+
+
 def create_mock_analysis(classification: ResultClassification) -> AnalysisResult:
     return AnalysisResult(
         classification=classification,
@@ -97,7 +128,7 @@ def create_mock_analysis(classification: ResultClassification) -> AnalysisResult
         security_blocked=classification == ResultClassification.SECURITY_BLOCKED,
         resource_limited=classification == ResultClassification.RESOURCE_LIMIT,
         timeout=classification == ResultClassification.TIMEOUT,
-        exit_code=0
+        exit_code=0,
     )
 
 
@@ -105,6 +136,28 @@ def test_initial_state() -> None:
     plan = TaskPlan(goal="Goal", steps=[TaskStep(step_id="1", title="title", description="desc")])
     ctrl = OrchestratorController(plan=plan, executor=MockExecutor({}))
     assert ctrl.context.orchestrator_state == OrchestratorState.READY
+
+
+def test_controller_execution_identifiers_are_unique() -> None:
+    plan = TaskPlan(goal="Goal", steps=[TaskStep("1", "title", "desc")])
+    first = OrchestratorController(plan=plan, executor=MockExecutor({}))
+    second = OrchestratorController(
+        plan=TaskPlan(goal="Goal", steps=[TaskStep("1", "title", "desc")]),
+        executor=MockExecutor({}),
+    )
+
+    assert first.context.plan_id.startswith("execution-")
+    assert first.context.plan_id != second.context.plan_id
+
+
+def test_terminal_state_rejects_stale_active_step() -> None:
+    step = TaskStep("1", "title", "desc")
+    ctrl = OrchestratorController(TaskPlan("Goal", [step]), MockExecutor({}))
+    step.transition_to(StepStatus.IN_PROGRESS)
+    ctrl.context.current_step_id = step.step_id
+
+    with pytest.raises(ValueError, match="Terminal orchestrator state retains an active step"):
+        ctrl._transition_to(OrchestratorState.FAILED)
 
 
 def test_valid_and_invalid_state_transitions() -> None:
@@ -140,6 +193,27 @@ def test_executor_exception_fails_step_safely() -> None:
     assert ctrl.context.failed_steps == ["1"]
     assert ctrl.context.execution_history[0].error == "Unexpected executor failure (RuntimeError)."
     assert "provider secret" not in ctrl.context.execution_history[0].error
+
+
+def test_executor_exception_finalizes_when_exception_propagation_is_enabled() -> None:
+    step = TaskStep(step_id="1", title="title", description="desc")
+    ctrl = OrchestratorController(
+        plan=TaskPlan(goal="Goal", steps=[step]), executor=RaisingExecutor()
+    )
+    ctrl.propagate_executor_exceptions = True
+
+    ctrl.step()
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.FAILED
+    assert step.status == StepStatus.FAILED
+    assert ctrl.context.current_step_id is None
+    assert ctrl.context.failed_steps == ["1"]
+    assert len(ctrl.context.execution_history) == 1
+    result = ctrl.context.execution_history[0]
+    assert result.analysis is not None
+    assert result.analysis.classification == ResultClassification.UNKNOWN_FAILURE
+    assert result.error == "Unexpected executor failure (RuntimeError)."
+    assert result.execution_metadata == {"exception_type": "RuntimeError"}
 
 
 def test_empty_criteria_is_inconclusive_and_does_not_complete() -> None:
@@ -192,9 +266,7 @@ def test_verification_keyboard_interrupt_propagates() -> None:
 @pytest.mark.parametrize("exception", [KeyboardInterrupt(), SystemExit()])
 def test_executor_base_exception_cancels_and_propagates(exception: BaseException) -> None:
     step = TaskStep("1", "title", "desc")
-    ctrl = OrchestratorController(
-        TaskPlan("Goal", [step]), InterruptingExecutor(exception)
-    )
+    ctrl = OrchestratorController(TaskPlan("Goal", [step]), InterruptingExecutor(exception))
 
     with pytest.raises(type(exception)):
         ctrl.step()
@@ -229,15 +301,21 @@ def test_terminal_bookkeeping_is_idempotent() -> None:
         plan=TaskPlan(goal="Goal", steps=[step]), executor=MockExecutor({})
     )
 
+    step.transition_to(StepStatus.IN_PROGRESS)
+    ctrl.context.current_step_id = step.step_id
     ctrl._complete_step(step)
     ctrl._complete_step(step)
     assert ctrl.context.completed_steps == ["1"]
 
     ctrl.context.orchestrator_state = OrchestratorState.READY
-    ctrl._fail_step(step)
-    ctrl._fail_step(step)
-    assert ctrl.context.failed_steps == ["1"]
-    assert ctrl.context.completed_steps == []
+    failed_step = TaskStep(step_id="2", title="title", description="desc")
+    ctrl.plan.steps.append(failed_step)
+    failed_step.transition_to(StepStatus.IN_PROGRESS)
+    ctrl.context.current_step_id = failed_step.step_id
+    ctrl._fail_step(failed_step)
+    ctrl._fail_step(failed_step)
+    assert ctrl.context.failed_steps == ["2"]
+    assert ctrl.context.completed_steps == ["1"]
 
 
 def test_successful_step() -> None:
@@ -256,10 +334,12 @@ def test_dependency_ordering() -> None:
     step2 = TaskStep(step_id="2", title="title", description="desc", dependencies=["1"])
     plan = TaskPlan(goal="Goal", steps=[step1, step2])
 
-    executor = MockExecutor({
-        "1": [create_mock_analysis(ResultClassification.SUCCESS)],
-        "2": [create_mock_analysis(ResultClassification.SUCCESS)]
-    })
+    executor = MockExecutor(
+        {
+            "1": [create_mock_analysis(ResultClassification.SUCCESS)],
+            "2": [create_mock_analysis(ResultClassification.SUCCESS)],
+        }
+    )
     ctrl = OrchestratorController(plan=plan, executor=executor, verifier=TrustedVerifier())
 
     ctrl.step()
@@ -275,12 +355,14 @@ def test_retryable_failure() -> None:
     step1 = TaskStep(step_id="1", title="title", description="desc")
     plan = TaskPlan(goal="Goal", steps=[step1])
 
-    executor = MockExecutor({
-        "1": [
-            create_mock_analysis(ResultClassification.RETRYABLE_FAILURE),
-            create_mock_analysis(ResultClassification.SUCCESS)
-        ]
-    })
+    executor = MockExecutor(
+        {
+            "1": [
+                create_mock_analysis(ResultClassification.RETRYABLE_FAILURE),
+                create_mock_analysis(ResultClassification.SUCCESS),
+            ]
+        }
+    )
     ctrl = OrchestratorController(plan=plan, executor=executor, verifier=TrustedVerifier())
 
     ctrl.step()
@@ -294,14 +376,16 @@ def test_retry_limit() -> None:
     step1 = TaskStep(step_id="1", title="title", description="desc")
     plan = TaskPlan(goal="Goal", steps=[step1])
 
-    executor = MockExecutor({
-        "1": [
-            create_mock_analysis(ResultClassification.RETRYABLE_FAILURE),
-            create_mock_analysis(ResultClassification.RETRYABLE_FAILURE),
-            create_mock_analysis(ResultClassification.RETRYABLE_FAILURE),
-            create_mock_analysis(ResultClassification.RETRYABLE_FAILURE)
-        ]
-    })
+    executor = MockExecutor(
+        {
+            "1": [
+                create_mock_analysis(ResultClassification.RETRYABLE_FAILURE),
+                create_mock_analysis(ResultClassification.RETRYABLE_FAILURE),
+                create_mock_analysis(ResultClassification.RETRYABLE_FAILURE),
+                create_mock_analysis(ResultClassification.RETRYABLE_FAILURE),
+            ]
+        }
+    )
     # max_step_retries is 2 -> meaning 3 total attempts
     ctrl = OrchestratorController(plan=plan, executor=executor, max_step_retries=2)
 
@@ -315,9 +399,7 @@ def test_security_blocked() -> None:
     step1 = TaskStep(step_id="1", title="title", description="desc")
     plan = TaskPlan(goal="Goal", steps=[step1])
 
-    executor = MockExecutor({
-        "1": [create_mock_analysis(ResultClassification.SECURITY_BLOCKED)]
-    })
+    executor = MockExecutor({"1": [create_mock_analysis(ResultClassification.SECURITY_BLOCKED)]})
     ctrl = OrchestratorController(plan=plan, executor=executor)
 
     ctrl.run()
@@ -330,9 +412,7 @@ def test_resource_limit() -> None:
     step1 = TaskStep(step_id="1", title="title", description="desc")
     plan = TaskPlan(goal="Goal", steps=[step1])
 
-    executor = MockExecutor({
-        "1": [create_mock_analysis(ResultClassification.RESOURCE_LIMIT)]
-    })
+    executor = MockExecutor({"1": [create_mock_analysis(ResultClassification.RESOURCE_LIMIT)]})
     ctrl = OrchestratorController(plan=plan, executor=executor)
 
     ctrl.run()
@@ -344,9 +424,9 @@ def test_non_retryable_failure() -> None:
     step1 = TaskStep(step_id="1", title="title", description="desc")
     plan = TaskPlan(goal="Goal", steps=[step1])
 
-    executor = MockExecutor({
-        "1": [create_mock_analysis(ResultClassification.NON_RETRYABLE_FAILURE)]
-    })
+    executor = MockExecutor(
+        {"1": [create_mock_analysis(ResultClassification.NON_RETRYABLE_FAILURE)]}
+    )
     ctrl = OrchestratorController(plan=plan, executor=executor)
 
     ctrl.run()
@@ -359,9 +439,11 @@ def test_unknown_failure() -> None:
     step1 = TaskStep(step_id="1", title="title", description="desc")
     plan = TaskPlan(goal="Goal", steps=[step1])
 
-    executor = MockExecutor({
-        "1": [] # Returns None analysis
-    })
+    executor = MockExecutor(
+        {
+            "1": []  # Returns None analysis
+        }
+    )
     ctrl = OrchestratorController(plan=plan, executor=executor)
 
     ctrl.run()
@@ -375,7 +457,7 @@ def test_cancellation() -> None:
     ctrl = OrchestratorController(plan=plan, executor=MockExecutor({}))
 
     ctrl.cancel()
-    ctrl.run() # Should do nothing
+    ctrl.run()  # Should do nothing
     assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
 
 
@@ -418,9 +500,7 @@ def test_concurrent_step_calls_execute_only_once() -> None:
 def test_completion_wins_then_cancellation_preserves_completed_history() -> None:
     step = TaskStep("1", "title", "desc")
     executor = BlockingExecutor()
-    ctrl = OrchestratorController(
-        TaskPlan("Goal", [step]), executor, verifier=TrustedVerifier()
-    )
+    ctrl = OrchestratorController(TaskPlan("Goal", [step]), executor, verifier=TrustedVerifier())
     worker = Thread(target=ctrl.step)
     worker.start()
     assert executor.started.wait(1)
@@ -438,9 +518,7 @@ def test_completion_wins_then_cancellation_preserves_completed_history() -> None
 def test_completion_observer_never_sees_stale_current_step() -> None:
     step = TaskStep("1", "title", "desc")
     executor = BlockingExecutor()
-    ctrl = OrchestratorController(
-        TaskPlan("Goal", [step]), executor, verifier=TrustedVerifier()
-    )
+    ctrl = OrchestratorController(TaskPlan("Goal", [step]), executor, verifier=TrustedVerifier())
     worker = Thread(target=ctrl.step)
     worker.start()
     assert executor.started.wait(1)
@@ -547,15 +625,77 @@ def test_repeated_cancellation_is_idempotent() -> None:
     assert ctrl.context.current_step_id is None
     assert ctrl.context.completed_steps == []
 
+
+def test_unconfirmed_cancellation_reaches_bounded_failure_state(monkeypatch) -> None:
+    step = TaskStep("1", "title", "desc")
+    ctrl = OrchestratorController(TaskPlan("Goal", [step]), MockExecutor({}))
+
+    class UnconfirmedCancellation:
+        termination_confirmed = False
+        has_active_execution = True
+
+        def cancel(self) -> bool:
+            return True
+
+        def wait_for_termination(self, timeout: float) -> bool:
+            assert timeout == ctrl.CANCELLATION_GRACE_SECONDS
+            return False
+
+    cancellation = UnconfirmedCancellation()
+    monkeypatch.setattr(ctrl, "cancellation_context", cancellation)
+    step.transition_to(StepStatus.IN_PROGRESS)
+    ctrl.context.current_step_id = step.step_id
+    ctrl.context.orchestrator_state = OrchestratorState.EXECUTING
+    ctrl._cancellation.set()
+
+    ctrl.cancel()
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLATION_FAILED
+    assert ctrl.context.orchestrator_state != OrchestratorState.CANCELLED
+    assert ctrl.context.current_step_id == step.step_id
+    assert ctrl.context.completed_steps == []
+    assert step.status == StepStatus.IN_PROGRESS
+
+
+def test_unconfirmed_cancellation_finalizes_after_termination_confirmation(monkeypatch) -> None:
+    step = TaskStep("1", "title", "desc")
+    ctrl = OrchestratorController(TaskPlan("Goal", [step]), MockExecutor({}))
+    step.transition_to(StepStatus.IN_PROGRESS)
+    ctrl.context.current_step_id = step.step_id
+    ctrl.context.orchestrator_state = OrchestratorState.EXECUTING
+
+    class EventuallyConfirmedCancellation:
+        termination_confirmed = False
+        has_active_execution = True
+
+        def cancel(self) -> bool:
+            return True
+
+        def wait_for_termination(self, timeout: float) -> bool:
+            self.termination_confirmed = True
+            self.has_active_execution = False
+            return True
+
+    cancellation = EventuallyConfirmedCancellation()
+    monkeypatch.setattr(ctrl, "cancellation_context", cancellation)
+    ctrl.cancel()
+
+    assert ctrl.context.orchestrator_state == OrchestratorState.CANCELLED
+    assert ctrl.context.current_step_id is None
+    assert step.status == StepStatus.CANCELLED
+
+
 def test_dependency_blocking() -> None:
     step1 = TaskStep(step_id="1", title="title", description="desc")
     step2 = TaskStep(step_id="2", title="title", description="desc", dependencies=["1"])
     plan = TaskPlan(goal="Goal", steps=[step1, step2])
 
-    executor = MockExecutor({
-        "1": [create_mock_analysis(ResultClassification.SECURITY_BLOCKED)],
-        "2": [create_mock_analysis(ResultClassification.SUCCESS)]
-    })
+    executor = MockExecutor(
+        {
+            "1": [create_mock_analysis(ResultClassification.SECURITY_BLOCKED)],
+            "2": [create_mock_analysis(ResultClassification.SUCCESS)],
+        }
+    )
     ctrl = OrchestratorController(plan=plan, executor=executor)
 
     ctrl.run()
@@ -574,7 +714,8 @@ def test_success_without_expected_file_is_not_completed(tmp_path) -> None:
     ctrl = OrchestratorController(
         TaskPlan("Goal", [step]),
         MockExecutor({"1": [create_mock_analysis(ResultClassification.SUCCESS)]}),
-        workspace_context=WorkspaceContext.from_shadow(original, active), max_step_retries=0,
+        workspace_context=WorkspaceContext.from_shadow(original, active),
+        max_step_retries=0,
     )
     ctrl.run()
     assert ctrl.context.orchestrator_state == OrchestratorState.FAILED
@@ -629,13 +770,19 @@ def test_verification_failure_retries_with_bound(tmp_path) -> None:
     original.mkdir()
     active.mkdir()
     step = TaskStep("1", "write", "write", success_criteria=["required file: result.txt"])
-    executor = MockExecutor({"1": [
-        create_mock_analysis(ResultClassification.SUCCESS),
-        create_mock_analysis(ResultClassification.SUCCESS),
-    ]})
+    executor = MockExecutor(
+        {
+            "1": [
+                create_mock_analysis(ResultClassification.SUCCESS),
+                create_mock_analysis(ResultClassification.SUCCESS),
+            ]
+        }
+    )
     ctrl = OrchestratorController(
-        TaskPlan("Goal", [step]), executor,
-        workspace_context=WorkspaceContext.from_shadow(original, active), max_step_retries=1,
+        TaskPlan("Goal", [step]),
+        executor,
+        workspace_context=WorkspaceContext.from_shadow(original, active),
+        max_step_retries=1,
     )
     ctrl.run()
     assert ctrl.context.orchestrator_state == OrchestratorState.FAILED
@@ -656,6 +803,7 @@ def test_capability_unavailable() -> None:
 
 def test_bounded_history() -> None:
     from velix_agent.orchestrator.models import ExecutionLimits
+
     step1 = TaskStep(step_id="1", title="title", description="desc")
     plan = TaskPlan(goal="Goal", steps=[step1])
 

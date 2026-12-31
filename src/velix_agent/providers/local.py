@@ -6,9 +6,20 @@ import urllib.request
 from typing import TYPE_CHECKING, Any
 
 from velix_agent.core.logging import get_logger
-from velix_agent.core.message import DocumentPart, ErrorPart, ImagePart, Message, TextPart
+from velix_agent.core.message import (
+    DocumentPart,
+    ErrorPart,
+    ImagePart,
+    Message,
+    TextPart,
+    ToolResultPart,
+)
 from velix_agent.core.response import AgentResponse
 from velix_agent.providers.base import Provider
+from velix_agent.providers.serialization import (
+    project_tool_result_for_provider,
+    provider_safe_error,
+)
 
 if TYPE_CHECKING:
     from velix_agent.tools.base import Tool
@@ -74,7 +85,15 @@ class LocalProvider(Provider):
                                 "Local provider does not support this file type."
                             )
                         elif isinstance(part, ErrorPart):
-                            parts_text.append(f"[System Note: {part.error}]")
+                            parts_text.append(f"[System Note: {provider_safe_error(part.error)}]")
+                        elif isinstance(part, ToolResultPart):
+                            parts_text.append(
+                                json.dumps(
+                                    project_tool_result_for_provider(
+                                        part.tool_name, part.data, part.error
+                                    )
+                                )
+                            )
 
                     ollama_messages.append(
                         {

@@ -14,6 +14,22 @@ class StepStatus(StrEnum):
     CANCELLED = "CANCELLED"
 
 
+_LEGAL_STEP_TRANSITIONS: dict[StepStatus, set[StepStatus]] = {
+    StepStatus.PENDING: {
+        StepStatus.READY, StepStatus.IN_PROGRESS, StepStatus.BLOCKED, StepStatus.CANCELLED
+    },
+    StepStatus.READY: {StepStatus.IN_PROGRESS, StepStatus.CANCELLED},
+    StepStatus.IN_PROGRESS: {
+        StepStatus.READY, StepStatus.COMPLETED, StepStatus.FAILED,
+        StepStatus.BLOCKED, StepStatus.CANCELLED,
+    },
+    StepStatus.COMPLETED: set(),
+    StepStatus.FAILED: {StepStatus.READY, StepStatus.CANCELLED},
+    StepStatus.BLOCKED: {StepStatus.CANCELLED},
+    StepStatus.CANCELLED: set(),
+}
+
+
 @dataclass
 class TaskStep:
     step_id: str
@@ -26,6 +42,20 @@ class TaskStep:
     context: str = ""
     retry_context: str = ""
     status: StepStatus = StepStatus.PENDING
+    expected_outcomes: list[str] = field(default_factory=list)
+    relevant_files: list[str] = field(default_factory=list)
+    relevant_directories: list[str] = field(default_factory=list)
+    verification_steps: list[str] = field(default_factory=list)
+    risks: list[str] = field(default_factory=list)
+    preconditions: list[str] = field(default_factory=list)
+
+    def transition_to(self, status: StepStatus) -> None:
+        """Apply a legal lifecycle transition for this step."""
+        if status == self.status:
+            return
+        if status not in _LEGAL_STEP_TRANSITIONS[self.status]:
+            raise ValueError(f"Invalid task-step transition: {self.status} -> {status}")
+        self.status = status
 
     def __post_init__(self) -> None:
         if not self.step_id or len(self.step_id) > 50:
@@ -44,6 +74,20 @@ class TaskStep:
             raise ValueError("Too many success_criteria")
         if len(self.failure_criteria) > 10:
             raise ValueError("Too many failure_criteria")
+        for name, values, limit in (
+            ("expected_outcomes", self.expected_outcomes, 10),
+            ("relevant_files", self.relevant_files, 20),
+            ("relevant_directories", self.relevant_directories, 20),
+            ("verification_steps", self.verification_steps, 10),
+            ("risks", self.risks, 10),
+            ("preconditions", self.preconditions, 10),
+        ):
+            if len(values) > limit:
+                raise ValueError(f"Too many {name}")
+            if not all(isinstance(value, str) and value.strip() for value in values):
+                raise ValueError(f"{name} must contain non-empty strings")
+            if any(len(value) > 500 for value in values):
+                raise ValueError(f"{name} contains an item exceeding 500 characters")
 
 
 @dataclass
@@ -52,6 +96,9 @@ class TaskPlan:
     steps: list[TaskStep] = field(default_factory=list)
     constraints: list[str] = field(default_factory=list)
     assumptions: list[str] = field(default_factory=list)
+    repository_context: dict[str, object] = field(default_factory=dict)
+    risks: list[str] = field(default_factory=list)
+    verification_strategy: list[str] = field(default_factory=list)
 
     def validate(self) -> None:
         if not self.goal or len(self.goal) > 1000:
@@ -64,6 +111,16 @@ class TaskPlan:
             raise ValueError("Too many constraints")
         if len(self.assumptions) > 20:
             raise ValueError("Too many assumptions")
+        if len(self.repository_context) > 20:
+            raise ValueError("Too much repository_context")
+        for name, values, limit in (
+            ("risks", self.risks, 20),
+            ("verification_strategy", self.verification_strategy, 10),
+        ):
+            if len(values) > limit:
+                raise ValueError(f"Too many {name}")
+            if not all(isinstance(value, str) and value.strip() for value in values):
+                raise ValueError(f"{name} must contain non-empty strings")
 
         step_ids = set()
         for step in self.steps:

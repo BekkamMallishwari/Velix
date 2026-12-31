@@ -223,6 +223,9 @@ def _run_one_shot(runtime: Runtime, task: str) -> None:
     elif state == OrchestratorState.CANCELLED:
         console.print(f"\n[yellow]Task cancelled.[/yellow]  [dim]({time_str})[/dim]")
         raise typer.Exit(code=1)
+    elif state == OrchestratorState.CANCELLATION_FAILED:
+        print_error(console, f"Task cancellation could not be confirmed.  ({time_str})")
+        raise typer.Exit(code=1)
     else:
         console.print(f"\nTask finished with state: {state}  [dim]({time_str})[/dim]")
 

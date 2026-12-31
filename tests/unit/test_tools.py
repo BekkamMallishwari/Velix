@@ -3,7 +3,7 @@
 import pytest
 
 from velix_agent.sandbox.manager import SandboxManager
-from velix_agent.sandbox.result import SandboxError, SandboxResult
+from velix_agent.sandbox.result import SandboxError, SandboxExecutionError, SandboxResult
 from velix_agent.tools.base import Tool, ToolResult
 from velix_agent.tools.list_directory import ListDirectoryTool
 from velix_agent.tools.read_file import ReadFileTool
@@ -82,6 +82,27 @@ def test_tool_result_validation():
 
     with pytest.raises(ValueError, match="Error response must include error details"):
         ToolResult(status="error")
+
+
+def test_run_command_preserves_combined_sandbox_failure(workspace):
+    original = ValueError("backend failure")
+
+    class CombinedFailureSandbox(MockSandboxManager):
+        def execute(self, command, workspace_root):
+            raise SandboxExecutionError(
+                original, {"registry_cleanup": "RuntimeError"}, "exec-1"
+            )
+
+    result = RunCommandTool(CombinedFailureSandbox(), workspace).execute(
+        command=["controlled"]
+    )
+
+    assert result.status == "error"
+    assert result.data["original_exception_type"] == "ValueError"
+    assert "backend failure" in result.data["original_exception_message"]
+    assert result.data["cleanup_diagnostics"] == {"registry_cleanup": "RuntimeError"}
+    assert result.data["execution_id"] == "exec-1"
+    assert result.data["combined_failure"] is True
 
 
 # --- Test ReadFileTool ---

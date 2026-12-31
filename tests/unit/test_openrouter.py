@@ -161,7 +161,7 @@ def test_tool_result_round_trip(mock_openai_client):
     ]
     assert msgs[2]["role"] == "tool"
     assert msgs[2]["tool_call_id"] == "call_1"
-    assert msgs[2]["content"] == """{"status": "ok"}"""
+    assert msgs[2]["content"] == """{"result": "Tool completed."}"""
 
 
 def test_api_auth_error(mock_openai_client):

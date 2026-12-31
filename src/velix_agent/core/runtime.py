@@ -145,6 +145,11 @@ class Runtime:
             try:
                 if hasattr(self, "shadow_manager") and self.shadow_manager is not None:
                     self.shadow_manager.host_workspace = Path(value).resolve()
+                if hasattr(self, "workspace_context"):
+                    root = Path(value).resolve()
+                    object.__setattr__(self.workspace_context, "original_root", root)
+                    if self.workspace_context.lifecycle == "host":
+                        object.__setattr__(self.workspace_context, "active_root", root)
             except Exception:
                 pass
 

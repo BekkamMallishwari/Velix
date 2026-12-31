@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from velix_agent.tools.base import Tool, ToolResult
+from velix_agent.tools.guarded_io import guarded_replace
 
 
 class EditFileTool(Tool):
@@ -43,6 +44,7 @@ class EditFileTool(Tool):
                     "type": "string",
                     "description": "The replacement text.",
                 },
+                "expected_hash": {"type": "string", "description": "Optional SHA-256 version."},
             },
             "required": ["file_path", "old_text", "new_text"],
         }
@@ -51,6 +53,7 @@ class EditFileTool(Tool):
         file_path_str = kwargs.get("file_path")
         old_text = kwargs.get("old_text")
         new_text = kwargs.get("new_text")
+        expected_hash = kwargs.get("expected_hash")
 
         if not file_path_str:
             return ToolResult(status="error", error="Missing required argument: 'file_path'")
@@ -68,6 +71,15 @@ class EditFileTool(Tool):
         try:
             from velix_agent.utils.paths import resolve_safe_path
 
+            lexical_path = (
+                self.workspace_root / file_path_str
+                if not Path(file_path_str).is_absolute()
+                else Path(file_path_str)
+            )
+            if lexical_path.is_symlink():
+                return ToolResult(
+                    status="error", error="Unsafe path: symbolic links are not editable."
+                )
             target_path = resolve_safe_path(self.workspace_root, file_path_str, is_write=True)
 
             if not target_path.exists():
@@ -92,7 +104,7 @@ class EditFileTool(Tool):
                 )
 
             new_content = content.replace(old_text, new_text)
-            target_path.write_text(new_content, encoding="utf-8")
+            guarded_replace(target_path, new_content.encode("utf-8"), expected_hash)
 
             return ToolResult(
                 status="success", data={"message": f"Successfully edited {file_path_str}"}
@@ -105,6 +117,8 @@ class EditFileTool(Tool):
             return ToolResult(
                 status="error", error=f"Permission denied editing file: {file_path_str}"
             )
+        except RuntimeError as e:
+            return ToolResult(status="error", error=str(e))
         except UnicodeDecodeError:
             return ToolResult(
                 status="error", error=f"File is not valid UTF-8 text: {file_path_str}"
